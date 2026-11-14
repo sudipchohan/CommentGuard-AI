@@ -10,6 +10,7 @@ interface TopbarProps {
 
 const PAGE_TITLES: Record<Page, { title: string; subtitle: string }> = {
   landing: { title: 'Landing', subtitle: '' },
+  auth: { title: 'Sign In', subtitle: '' },
   dashboard: { title: 'Dashboard', subtitle: 'Overview of your comment moderation activity' },
   inbox: { title: 'Comment Inbox', subtitle: 'Review and moderate comments across all platforms' },
   accounts: { title: 'Connected Accounts', subtitle: 'Manage your social media connections' },
