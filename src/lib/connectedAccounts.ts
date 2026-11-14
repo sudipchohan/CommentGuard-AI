@@ -14,14 +14,19 @@ export async function fetchConnectedAccounts(): Promise<{
     );
 
   if (accountsError) {
+    console.error('connected_accounts query error:', accountsError);
     return { data: null, error: 'Could not load connected accounts.' };
   }
 
-  const { data: channels } = await supabase
+  const { data: channels, error: channelsError } = await supabase
     .from('youtube_channels')
     .select(
       'id, connected_account_id, youtube_channel_id, title, description, thumbnail_url, subscriber_count, video_count, view_count',
     );
+
+  if (channelsError) {
+    console.error('youtube_channels query error:', channelsError);
+  }
 
   const channelByAccountId = new Map<string, YouTubeChannel>();
   for (const ch of channels ?? []) {
