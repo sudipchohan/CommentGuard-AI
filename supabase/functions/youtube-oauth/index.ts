@@ -1,0 +1,396 @@
+import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+};
+
+const GOOGLE_CLIENT_ID = Deno.env.get("GOOGLE_CLIENT_ID") ?? "";
+const GOOGLE_CLIENT_SECRET = Deno.env.get("GOOGLE_CLIENT_SECRET") ?? "";
+const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
+const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const EDGE_FUNCTION_URL = `${SUPABASE_URL}/functions/v1/youtube-oauth`;
+
+const YOUTUBE_SCOPES = [
+  "https://www.googleapis.com/auth/youtube.readonly",
+  "https://www.googleapis.com/auth/youtube.force-ssl",
+];
+
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+function getAuthClient(req: Request) {
+  const authHeader = req.headers.get("Authorization");
+  if (!authHeader) return null;
+  return createClient(SUPABASE_URL, Deno.env.get("SUPABASE_ANON_KEY") ?? "", {
+    global: { headers: { Authorization: authHeader } },
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
+
+function getAdminClient() {
+  return createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
+
+async function getUser(req: Request) {
+  const client = getAuthClient(req);
+  if (!client) return { user: null, client: null };
+  const { data, error } = await client.auth.getUser();
+  if (error || !data.user) return { user: null, client: null };
+  return { user: data.user, client };
+}
+
+async function getWorkspaceId(adminClient: ReturnType<typeof getAdminClient>, userId: string) {
+  const { data, error } = await adminClient
+    .from("workspaces")
+    .select("id")
+    .eq("owner_id", userId)
+    .maybeSingle();
+  if (error || !data) return null;
+  return data.id as string;
+}
+
+async function generateState(adminClient: ReturnType<typeof getAdminClient>, userId: string) {
+  const state = crypto.randomUUID() + crypto.randomUUID();
+  await adminClient.from("oauth_states").insert({
+    state,
+    user_id: userId,
+    platform: "YouTube",
+  });
+  return state;
+}
+
+async function consumeState(
+  adminClient: ReturnType<typeof getAdminClient>,
+  state: string,
+  userId: string,
+): Promise<boolean> {
+  const { data, error } = await adminClient
+    .from("oauth_states")
+    .update({ consumed_at: new Date().toISOString() })
+    .eq("state", state)
+    .eq("user_id", userId)
+    .is("consumed_at", null)
+    .gt("created_at", new Date(Date.now() - 10 * 60 * 1000).toISOString())
+    .select()
+    .maybeSingle();
+  return !error && !!data;
+}
+
+async function exchangeCodeForTokens(code: string, redirectUri: string) {
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      code,
+      client_id: GOOGLE_CLIENT_ID,
+      client_secret: GOOGLE_CLIENT_SECRET,
+      redirect_uri: redirectUri,
+      grant_type: "authorization_code",
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    console.error("Token exchange failed", res.status);
+    return null;
+  }
+  return await res.json();
+}
+
+async function getYouTubeChannel(accessToken: string) {
+  const res = await fetch(
+    "https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true",
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+  );
+  if (!res.ok) {
+    console.error("YouTube API failed", res.status);
+    return null;
+  }
+  const data = await res.json();
+  const channel = data.items?.[0];
+  if (!channel) return null;
+  return {
+    id: channel.id as string,
+    title: channel.snippet?.title as string,
+    description: channel.snippet?.description as string,
+    thumbnailUrl: channel.snippet?.thumbnails?.default?.url as string,
+    subscriberCount: channel.statistics?.subscriberCount
+      ? parseInt(channel.statistics.subscriberCount, 10)
+      : null,
+    videoCount: channel.statistics?.videoCount
+      ? parseInt(channel.statistics.videoCount, 10)
+      : null,
+    viewCount: channel.statistics?.viewCount
+      ? parseInt(channel.statistics.viewCount, 10)
+      : null,
+  };
+}
+
+async function revokeToken(token: string) {
+  try {
+    await fetch(`https://oauth2.googleapis.com/revoke?token=${token}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    });
+  } catch {
+    // Best-effort; don't block disconnect on revoke failure
+  }
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 200, headers: corsHeaders });
+  }
+
+  const url = new URL(req.url);
+  const action = url.searchParams.get("action") ?? "callback";
+  const code = url.searchParams.get("code");
+  const state = url.searchParams.get("state");
+  const error = url.searchParams.get("error");
+  const redirectOrigin = url.searchParams.get("origin");
+
+  try {
+    // ── Step 1: Generate OAuth URL ──────────────────────────────
+    if (action === "auth" && req.method === "GET") {
+      if (!GOOGLE_CLIENT_ID) {
+        return json({ error: "Google OAuth credentials are not configured." }, 500);
+      }
+      const { user } = await getUser(req);
+      if (!user) return json({ error: "Unauthorized." }, 401);
+
+      const admin = getAdminClient();
+      const stateToken = await generateState(admin, user.id);
+      const redirectUri = `${EDGE_FUNCTION_URL}?action=callback`;
+
+      const params = new URLSearchParams({
+        client_id: GOOGLE_CLIENT_ID,
+        redirect_uri: redirectUri,
+        response_type: "code",
+        scope: YOUTUBE_SCOPES.join(" "),
+        state: stateToken,
+        access_type: "offline",
+        prompt: "consent",
+      });
+
+      return json({ authUrl: `https://accounts.google.com/o/oauth2/v2/auth?${params}` });
+    }
+
+    // ── Step 2: OAuth Callback (redirect from Google) ──────────
+    if (action === "callback") {
+      const appOrigin = redirectOrigin ||
+        url.searchParams.get("redirect_origin") ||
+        new URL(req.headers.get("referer") ?? "http://localhost:5173").origin;
+
+      if (error) {
+        const target = new URL("/accounts", appOrigin);
+        target.searchParams.set("oauth_error", error === "access_denied" ? "denied" : "error");
+        return Response.redirect(target.toString(), 302);
+      }
+
+      if (!code || !state) {
+        const target = new URL("/accounts", appOrigin);
+        target.searchParams.set("oauth_error", "invalid_callback");
+        return Response.redirect(target.toString(), 302);
+      }
+
+      // Identify the user from the state token
+      const admin = getAdminClient();
+      const { data: stateRow } = await admin
+        .from("oauth_states")
+        .select("user_id")
+        .eq("state", state)
+        .maybeSingle();
+
+      if (!stateRow) {
+        const target = new URL("/accounts", appOrigin);
+        target.searchParams.set("oauth_error", "invalid_state");
+        return Response.redirect(target.toString(), 302);
+      }
+
+      const consumed = await consumeState(admin, state, stateRow.user_id);
+      if (!consumed) {
+        const target = new URL("/accounts", appOrigin);
+        target.searchParams.set("oauth_error", "expired_state");
+        return Response.redirect(target.toString(), 302);
+      }
+
+      const redirectUri = `${EDGE_FUNCTION_URL}?action=callback`;
+      const tokens = await exchangeCodeForTokens(code, redirectUri);
+      if (!tokens || !tokens.access_token) {
+        const target = new URL("/accounts", appOrigin);
+        target.searchParams.set("oauth_error", "token_exchange_failed");
+        return Response.redirect(target.toString(), 302);
+      }
+
+      const channel = await getYouTubeChannel(tokens.access_token);
+      if (!channel) {
+        const target = new URL("/accounts", appOrigin);
+        target.searchParams.set("oauth_error", "no_channel");
+        return Response.redirect(target.toString(), 302);
+      }
+
+      const userId = stateRow.user_id;
+      const workspaceId = await getWorkspaceId(admin, userId);
+      if (!workspaceId) {
+        const target = new URL("/accounts", appOrigin);
+        target.searchParams.set("oauth_error", "no_workspace");
+        return Response.redirect(target.toString(), 302);
+      }
+
+      // Upsert connected_account (prevent duplicates via unique constraint)
+      const { data: existing } = await admin
+        .from("connected_accounts")
+        .select("id")
+        .eq("workspace_id", workspaceId)
+        .eq("platform", "YouTube")
+        .maybeSingle();
+
+      const now = new Date().toISOString();
+      const expiresAt = tokens.expires_in
+        ? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
+        : null;
+
+      if (existing) {
+        await admin
+          .from("connected_accounts")
+          .update({
+            status: "connected",
+            channel_handle: channel.title,
+            channel_id: channel.id,
+            follower_count: channel.subscriberCount,
+            encrypted_access_token: tokens.access_token,
+            encrypted_refresh_token: tokens.refresh_token ?? null,
+            token_expires_at: expiresAt,
+            scopes: YOUTUBE_SCOPES,
+            last_synced_at: now,
+            connected_at: now,
+            disconnected_at: null,
+          })
+          .eq("id", existing.id);
+
+        // Update cached channel data
+        await admin
+          .from("youtube_channels")
+          .upsert(
+            {
+              connected_account_id: existing.id,
+              workspace_id: workspaceId,
+              youtube_channel_id: channel.id,
+              title: channel.title,
+              description: channel.description,
+              thumbnail_url: channel.thumbnailUrl,
+              subscriber_count: channel.subscriberCount,
+              video_count: channel.videoCount,
+              view_count: channel.viewCount,
+              cached_at: now,
+            },
+            { onConflict: "workspace_id,youtube_channel_id" },
+          );
+      } else {
+        const { data: newAccount } = await admin
+          .from("connected_accounts")
+          .insert({
+            workspace_id: workspaceId,
+            user_id: userId,
+            platform: "YouTube",
+            status: "connected",
+            channel_handle: channel.title,
+            channel_id: channel.id,
+            follower_count: channel.subscriberCount,
+            encrypted_access_token: tokens.access_token,
+            encrypted_refresh_token: tokens.refresh_token ?? null,
+            token_expires_at: expiresAt,
+            scopes: YOUTUBE_SCOPES,
+            last_synced_at: now,
+            connected_at: now,
+          })
+          .select()
+          .single();
+
+        if (newAccount) {
+          await admin.from("youtube_channels").insert({
+            connected_account_id: newAccount.id,
+            workspace_id: workspaceId,
+            youtube_channel_id: channel.id,
+            title: channel.title,
+            description: channel.description,
+            thumbnail_url: channel.thumbnailUrl,
+            subscriber_count: channel.subscriberCount,
+            video_count: channel.videoCount,
+            view_count: channel.viewCount,
+          });
+        }
+      }
+
+      const target = new URL("/accounts", appOrigin);
+      target.searchParams.set("oauth_success", "youtube");
+      return Response.redirect(target.toString(), 302);
+    }
+
+    // ── Step 3: Disconnect YouTube ─────────────────────────────
+    if (action === "disconnect" && req.method === "POST") {
+      const { user } = await getUser(req);
+      if (!user) return json({ error: "Unauthorized." }, 401);
+
+      const admin = getAdminClient();
+      const workspaceId = await getWorkspaceId(admin, user.id);
+      if (!workspaceId) return json({ error: "Workspace not found." }, 404);
+
+      const { data: account } = await admin
+        .from("connected_accounts")
+        .select("id, encrypted_access_token, encrypted_refresh_token")
+        .eq("workspace_id", workspaceId)
+        .eq("platform", "YouTube")
+        .eq("status", "connected")
+        .maybeSingle();
+
+      if (!account) return json({ error: "No connected YouTube account." }, 404);
+
+      // Revoke tokens at Google (best-effort)
+      if (account.encrypted_access_token) {
+        await revokeToken(account.encrypted_access_token);
+      }
+      if (account.encrypted_refresh_token) {
+        await revokeToken(account.encrypted_refresh_token);
+      }
+
+      // Clear tokens and mark as disconnected
+      await admin
+        .from("connected_accounts")
+        .update({
+          status: "not_connected",
+          channel_handle: null,
+          channel_id: null,
+          follower_count: null,
+          encrypted_access_token: null,
+          encrypted_refresh_token: null,
+          token_expires_at: null,
+          scopes: null,
+          last_synced_at: null,
+          connected_at: null,
+          disconnected_at: new Date().toISOString(),
+        })
+        .eq("id", account.id);
+
+      // Remove cached channel data
+      await admin
+        .from("youtube_channels")
+        .delete()
+        .eq("connected_account_id", account.id);
+
+      return json({ success: true });
+    }
+
+    return json({ error: "Unknown action." }, 400);
+  } catch (err) {
+    console.error("youtube-oauth error:", err);
+    return json({ error: "An unexpected error occurred." }, 500);
+  }
+});

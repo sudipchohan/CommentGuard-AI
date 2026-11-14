@@ -1,0 +1,2 @@
+[functions.youtube-oauth]
+verify_jwt = true

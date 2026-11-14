@@ -50,3 +50,38 @@ export type Page =
   | 'inbox'
   | 'analysis'
   | 'settings';
+
+export interface ConnectedAccount {
+  id: string;
+  workspace_id: string;
+  platform: Platform;
+  status: 'connected' | 'not_connected' | 'demo';
+  channel_handle: string | null;
+  channel_id: string | null;
+  follower_count: number | null;
+  scopes: string[] | null;
+  last_synced_at: string | null;
+  connected_at: string | null;
+  disconnected_at: string | null;
+}
+
+export interface YouTubeChannel {
+  id: string;
+  connected_account_id: string;
+  youtube_channel_id: string;
+  title: string;
+  description: string | null;
+  thumbnail_url: string | null;
+  subscriber_count: number | null;
+  video_count: number | null;
+  view_count: number | null;
+}
+
+export type PlatformStatus = 'connected' | 'not_connected' | 'demo';
+
+export interface PlatformInfo {
+  platform: Platform;
+  status: PlatformStatus;
+  account: ConnectedAccount | null;
+  channel: YouTubeChannel | null;
+}
