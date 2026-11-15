@@ -117,7 +117,9 @@ function getAdminClient() {
   });
 }
 
-async function getUser(req: Request) {
+// Verifies the caller's Supabase JWT server-side. Returns a null user when the
+// Authorization header is missing, invalid or expired. Exported for tests.
+export async function getUser(req: Request) {
   const client = getAuthClient(req);
   if (!client) return { user: null, client: null };
   const { data, error } = await client.auth.getUser();
@@ -410,7 +412,26 @@ export async function handleOAuthCallback(
   return Response.redirect(target.toString(), 302);
 }
 
-const handleRequest = async (req: Request) => {
+// Injected for tests; production uses the real Supabase-backed implementations.
+// The gateway JWT check is disabled for this function (see supabase/config.toml)
+// so application-level authentication is enforced here via `getUser`.
+export type HandlerDependencies = {
+  getUser: (req: Request) => Promise<{ user: { id: string } | null }>;
+  getAdminClient: () => ReturnType<typeof getAdminClient>;
+};
+
+const defaultHandlerDependencies: HandlerDependencies = {
+  getUser: async (req) => {
+    const { user } = await getUser(req);
+    return { user: user ? { id: user.id } : null };
+  },
+  getAdminClient,
+};
+
+export const handleRequest = async (
+  req: Request,
+  deps: HandlerDependencies = defaultHandlerDependencies,
+): Promise<Response> => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
@@ -427,7 +448,7 @@ const handleRequest = async (req: Request) => {
       if (!GOOGLE_CLIENT_ID) {
         return json({ error: "Google OAuth credentials are not configured." }, 500);
       }
-      const { user } = await getUser(req);
+      const { user } = await deps.getUser(req);
       if (!user) return json({ error: "Unauthorized." }, 401);
 
       // The application origin is supplied by the client and validated against
@@ -438,7 +459,7 @@ const handleRequest = async (req: Request) => {
         resolveAllowedOrigin(req.headers.get("Origin"));
       if (!appOrigin) return json({ error: "Origin not allowed." }, 400);
 
-      const admin = getAdminClient();
+      const admin = deps.getAdminClient();
       const stateToken = await generateState(admin, user.id, appOrigin);
       const redirectUri = `${EDGE_FUNCTION_URL}?action=callback`;
 
@@ -457,15 +478,15 @@ const handleRequest = async (req: Request) => {
 
     // ── Step 2: OAuth Callback (redirect from Google) ──────────
     if (action === "callback") {
-      return await handleOAuthCallback(getAdminClient(), { code, state, error });
+      return await handleOAuthCallback(deps.getAdminClient(), { code, state, error });
     }
 
     // ── Step 3: Disconnect YouTube ─────────────────────────────
     if (action === "disconnect" && req.method === "POST") {
-      const { user } = await getUser(req);
+      const { user } = await deps.getUser(req);
       if (!user) return json({ error: "Unauthorized." }, 401);
 
-      const admin = getAdminClient();
+      const admin = deps.getAdminClient();
       const workspaceId = await getWorkspaceId(admin, user.id);
       if (!workspaceId) return json({ error: "Workspace not found." }, 404);
 
@@ -522,5 +543,5 @@ const handleRequest = async (req: Request) => {
 };
 
 if (import.meta.main) {
-  Deno.serve(handleRequest);
+  Deno.serve((req) => handleRequest(req));
 }
