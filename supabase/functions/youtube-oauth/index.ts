@@ -1,10 +1,27 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import {
+  encryptToken,
+  encryptTokenOrNull,
+  tryDecryptToken,
+} from "./crypto.ts";
 
-const corsHeaders: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
-};
+const ALLOWED_METHODS = "GET, POST, OPTIONS";
+const ALLOWED_HEADERS = "Content-Type, Authorization, X-Client-Info, Apikey";
+
+// Explicit, allowlist-driven CORS headers. The wildcard origin is gone: the
+// request Origin is echoed back only when it resolves to a trusted application
+// origin (see resolveAllowedOrigin). Requests without an Origin header (Google's
+// browser redirect, server-to-server callers) are not CORS-scoped and receive no
+// Access-Control-Allow-Origin.
+function corsHeadersFor(allowedOrigin: string | null): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Access-Control-Allow-Methods": ALLOWED_METHODS,
+    "Access-Control-Allow-Headers": ALLOWED_HEADERS,
+    Vary: "Origin",
+  };
+  if (allowedOrigin) headers["Access-Control-Allow-Origin"] = allowedOrigin;
+  return headers;
+}
 
 const GOOGLE_CLIENT_ID = Deno.env.get("GOOGLE_CLIENT_ID") ?? "";
 const GOOGLE_CLIENT_SECRET = Deno.env.get("GOOGLE_CLIENT_SECRET") ?? "";
@@ -83,10 +100,14 @@ export function resolveAllowedOrigin(raw: string | null): string | null {
   return null;
 }
 
-function json(body: unknown, status = 200) {
+function json(
+  body: unknown,
+  status = 200,
+  cors: Record<string, string> = {},
+) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" },
+    headers: { ...cors, "Content-Type": "application/json" },
   });
 }
 
@@ -335,6 +356,13 @@ export async function handleOAuthCallback(
     ? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
     : null;
 
+  // Encrypt before persistence. encryptToken throws when the key is missing or
+  // invalid, so the request fails closed and plaintext is never written.
+  const encryptedAccessToken = await encryptToken(tokens.access_token);
+  const encryptedRefreshToken = await encryptTokenOrNull(
+    tokens.refresh_token ?? null,
+  );
+
   if (existing) {
     await admin
       .from("connected_accounts")
@@ -343,8 +371,8 @@ export async function handleOAuthCallback(
         channel_handle: channel.title,
         channel_id: channel.id,
         follower_count: channel.subscriberCount,
-        encrypted_access_token: tokens.access_token,
-        encrypted_refresh_token: tokens.refresh_token ?? null,
+        encrypted_access_token: encryptedAccessToken,
+        encrypted_refresh_token: encryptedRefreshToken,
         token_expires_at: expiresAt,
         scopes: YOUTUBE_SCOPES,
         last_synced_at: now,
@@ -382,8 +410,8 @@ export async function handleOAuthCallback(
         channel_handle: channel.title,
         channel_id: channel.id,
         follower_count: channel.subscriberCount,
-        encrypted_access_token: tokens.access_token,
-        encrypted_refresh_token: tokens.refresh_token ?? null,
+        encrypted_access_token: encryptedAccessToken,
+        encrypted_refresh_token: encryptedRefreshToken,
         token_expires_at: expiresAt,
         scopes: YOUTUBE_SCOPES,
         last_synced_at: now,
@@ -432,8 +460,17 @@ export const handleRequest = async (
   req: Request,
   deps: HandlerDependencies = defaultHandlerDependencies,
 ): Promise<Response> => {
+  const rawOrigin = req.headers.get("Origin");
+  const requestOrigin = resolveAllowedOrigin(rawOrigin);
+  const cors = corsHeadersFor(requestOrigin);
+
   if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
+    return new Response(null, { status: 200, headers: cors });
+  }
+
+  // Reject browser requests arriving from an origin outside the allowlist.
+  if (rawOrigin && !requestOrigin) {
+    return json({ error: "Origin not allowed." }, 403, corsHeadersFor(null));
   }
 
   const url = new URL(req.url);
@@ -446,10 +483,10 @@ export const handleRequest = async (
     // ── Step 1: Generate OAuth URL ──────────────────────────────
     if (action === "auth" && req.method === "GET") {
       if (!GOOGLE_CLIENT_ID) {
-        return json({ error: "Google OAuth credentials are not configured." }, 500);
+        return json({ error: "Google OAuth credentials are not configured." }, 500, cors);
       }
       const { user } = await deps.getUser(req);
-      if (!user) return json({ error: "Unauthorized." }, 401);
+      if (!user) return json({ error: "Unauthorized." }, 401, cors);
 
       // The application origin is supplied by the client and validated against
       // the allowlist. It is bound into the single-use state token so the
@@ -457,7 +494,7 @@ export const handleRequest = async (
       const appOrigin =
         resolveAllowedOrigin(url.searchParams.get("origin")) ??
         resolveAllowedOrigin(req.headers.get("Origin"));
-      if (!appOrigin) return json({ error: "Origin not allowed." }, 400);
+      if (!appOrigin) return json({ error: "Origin not allowed." }, 400, cors);
 
       const admin = deps.getAdminClient();
       const stateToken = await generateState(admin, user.id, appOrigin);
@@ -473,7 +510,7 @@ export const handleRequest = async (
         prompt: "consent",
       });
 
-      return json({ authUrl: `https://accounts.google.com/o/oauth2/v2/auth?${params}` });
+      return json({ authUrl: `https://accounts.google.com/o/oauth2/v2/auth?${params}` }, 200, cors);
     }
 
     // ── Step 2: OAuth Callback (redirect from Google) ──────────
@@ -484,11 +521,11 @@ export const handleRequest = async (
     // ── Step 3: Disconnect YouTube ─────────────────────────────
     if (action === "disconnect" && req.method === "POST") {
       const { user } = await deps.getUser(req);
-      if (!user) return json({ error: "Unauthorized." }, 401);
+      if (!user) return json({ error: "Unauthorized." }, 401, cors);
 
       const admin = deps.getAdminClient();
       const workspaceId = await getWorkspaceId(admin, user.id);
-      if (!workspaceId) return json({ error: "Workspace not found." }, 404);
+      if (!workspaceId) return json({ error: "Workspace not found." }, 404, cors);
 
       const { data: account } = await admin
         .from("connected_accounts")
@@ -498,15 +535,15 @@ export const handleRequest = async (
         .eq("status", "connected")
         .maybeSingle();
 
-      if (!account) return json({ error: "No connected YouTube account." }, 404);
+      if (!account) return json({ error: "No connected YouTube account." }, 404, cors);
 
-      // Revoke tokens at Google (best-effort)
-      if (account.encrypted_access_token) {
-        await revokeToken(account.encrypted_access_token);
-      }
-      if (account.encrypted_refresh_token) {
-        await revokeToken(account.encrypted_refresh_token);
-      }
+      // Decrypt (verifying the GCM authentication tag) before sending the token
+      // to Google. Legacy plaintext passes through unchanged; an unreadable
+      // value is skipped rather than sent to Google as ciphertext.
+      const accessToken = await tryDecryptToken(account.encrypted_access_token);
+      if (accessToken) await revokeToken(accessToken);
+      const refreshToken = await tryDecryptToken(account.encrypted_refresh_token);
+      if (refreshToken) await revokeToken(refreshToken);
 
       // Clear tokens and mark as disconnected
       await admin
@@ -532,13 +569,13 @@ export const handleRequest = async (
         .delete()
         .eq("connected_account_id", account.id);
 
-      return json({ success: true });
+      return json({ success: true }, 200, cors);
     }
 
-    return json({ error: "Unknown action." }, 400);
+    return json({ error: "Unknown action." }, 400, cors);
   } catch (err) {
     console.error("youtube-oauth error:", err);
-    return json({ error: "An unexpected error occurred." }, 500);
+    return json({ error: "An unexpected error occurred." }, 500, cors);
   }
 };
 

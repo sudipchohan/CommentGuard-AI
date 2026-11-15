@@ -6,10 +6,14 @@
 //     --allow-read reading supabase/config.toml
 //     --allow-net  resolving the npm:/jsr: specifiers (network calls are
 //                  intercepted in-process via a stubbed globalThis.fetch)
-import { assertEquals, assert } from "jsr:@std/assert@1";
+import { assertEquals, assert, assertRejects } from "jsr:@std/assert@1";
 
 const MODULE_URL = new URL(
   "../supabase/functions/youtube-oauth/index.ts",
+  import.meta.url,
+).href;
+const CRYPTO_URL = new URL(
+  "../supabase/functions/youtube-oauth/crypto.ts",
   import.meta.url,
 ).href;
 
@@ -26,12 +30,27 @@ async function loadModule(
   return await import(`${MODULE_URL}?scenario=${tag}`);
 }
 
+async function loadCrypto(
+  tag: string,
+  env: Record<string, string | undefined>,
+) {
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) Deno.env.delete(key);
+    else Deno.env.set(key, value);
+  }
+  return await import(`${CRYPTO_URL}?scenario=${tag}`);
+}
+
+// Test-only keys (never real secrets). 32 bytes each.
+const keyB64 = (fill: number) =>
+  btoa(String.fromCharCode(...new Uint8Array(32).fill(fill)));
+const TEST_KEY = keyB64(7);
+const WRONG_KEY = keyB64(9);
+
 // ── Stateful fake Supabase admin client ────────────────────────
-// Unlike a result stub, this evaluates the query filters against in-memory
-// rows, so a `.eq("state", X)` / `.is("consumed_at", null)` / `.gt(...)`
-// genuinely decides whether a row matches. Every operation the function
-// performs is recorded (method + filter arguments) so tests can assert the
-// exact filters used by the OAuth state guard.
+// Evaluates query filters against in-memory rows, so a `.eq` / `.is` / `.gt`
+// genuinely decides whether a row matches, and records every operation's
+// method + filter arguments for assertions.
 type Row = Record<string, unknown>;
 type Filter = { kind: "eq" | "is" | "gt"; column: string; value: unknown };
 type RecordedOp = {
@@ -75,7 +94,6 @@ function createFakeAdmin(seed: Record<string, Row[]> = {}) {
           ? (row[f.column] ?? null) === null
           : row[f.column] === f.value;
       }
-      // ISO-8601 UTC timestamps sort lexicographically, matching `>` semantics.
       return String(row[f.column]) > String(f.value);
     });
 
@@ -207,6 +225,38 @@ function stubFetch(routes: Array<[string, () => Response]>) {
   };
 }
 
+function stubFetchRecording(routes: Array<[string, () => Response]>) {
+  const original = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = ((input: string | URL | Request) => {
+    const url = typeof input === "string"
+      ? input
+      : input instanceof URL
+      ? input.href
+      : input.url;
+    calls.push(url);
+    for (const [match, responder] of routes) {
+      if (url.includes(match)) return Promise.resolve(responder());
+    }
+    return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+  }) as typeof fetch;
+  return { calls, restore: () => { globalThis.fetch = original; } };
+}
+
+function captureConsoleErrors() {
+  const original = console.error;
+  const calls: unknown[][] = [];
+  console.error = ((...args: unknown[]) => {
+    calls.push(args);
+  }) as typeof console.error;
+  return {
+    calls,
+    restore: () => {
+      console.error = original;
+    },
+  };
+}
+
 const jsonRes = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
@@ -238,6 +288,8 @@ const PROD_ENV = {
   SUPABASE_URL: "https://proj.supabase.co",
   SUPABASE_ANON_KEY: "anon-key",
   ALLOW_LOCAL_DEV_ORIGINS: undefined,
+  OAUTH_TOKEN_ENC_KEY: TEST_KEY,
+  OAUTH_TOKEN_ENC_KEY_PREV: undefined,
 };
 
 // Handler tests need Google credentials configured so `action=auth` succeeds.
@@ -294,7 +346,6 @@ Deno.test("config: verify_jwt is disabled only for youtube-oauth", async () => {
     /verify_jwt\s*=\s*false/.test(section![1]),
     "youtube-oauth must set verify_jwt = false",
   );
-  // The rest of the file must not globally disable JWT verification.
   const outsideSection = cfg.replace(
     /\[functions\.youtube-oauth\]([\s\S]*?)(?:\n\[|$)/,
     "",
@@ -392,14 +443,11 @@ Deno.test("fake-db: state guard issues exact state/user/consumed_at/expiry filte
     restore();
   }
 
-  // The state lookup must match the exact state token.
   const select = lastOp(admin, "oauth_states", "select")!;
   assertEquals(select.values, null);
   assertEquals(select.filters.length, 1);
   assertEquals(select.filters[0], { kind: "eq", column: "state", value: state });
 
-  // The single-use consume must match state + user_id + consumed_at IS NULL +
-  // a 10-minute created_at window.
   const update = lastOp(admin, "oauth_states", "update")!;
   assertEquals(filterOf(update, "state"), {
     kind: "eq",
@@ -423,7 +471,6 @@ Deno.test("fake-db: state guard issues exact state/user/consumed_at/expiry filte
     Math.abs(Date.parse(expiry.value as string) - tenMinutesAgo) < 5_000,
     "created_at filter must cut off ~10 minutes in the past",
   );
-  // The update both filtered and matched a row (the state was consumed).
   assertEquals(update.rowCount, 1);
 });
 
@@ -511,8 +558,6 @@ Deno.test("state: single-use — a successful callback consumes the state", asyn
       ),
     );
 
-    // Replaying the exact same state against the same store must now fail,
-    // because consumed_at was set by the first call.
     const second = await m.handleOAuthCallback(admin as never, {
       code: "auth-code",
       state,
@@ -629,7 +674,6 @@ Deno.test("callback: expired state redirects with expired_state", async () => {
       "/accounts?oauth_error=expired_state",
     ),
   );
-  // An expired state must not be consumed.
   assertEquals(lastOp(admin, "oauth_states", "update")!.rowCount, 0);
   assertEquals(admin.recorded.length > 0, true);
 });
@@ -656,8 +700,7 @@ Deno.test("callback: replayed state redirects with expired_state", async () => {
       "/accounts?oauth_error=expired_state",
     ),
   );
-  const op = lastOp(admin, "oauth_states", "update")!;
-  assertEquals(op.rowCount, 0);
+  assertEquals(lastOp(admin, "oauth_states", "update")!.rowCount, 0);
 });
 
 Deno.test("callback: valid state with no code or error -> invalid_callback", async () => {
@@ -836,8 +879,6 @@ Deno.test("http auth: callback works without Authorization header WITH valid sta
   const state = validState(m);
   const admin = createFakeAdmin(connectedSeed(state));
   const restore = stubFetch(GOOGLE_ROUTES);
-  // A deps object whose getUser throws proves the callback path never requires
-  // an Authorization header (it must not call getUser).
   const deps = {
     getUser: () => {
       throw new Error("callback must not require an Authorization header");
@@ -894,10 +935,7 @@ Deno.test("http: unknown actions are rejected with 400", async () => {
       "https://proj.supabase.co/functions/v1/youtube-oauth?action=drop_tables",
       { headers: { Authorization: "Bearer valid-token" } },
     );
-    const res = await m.handleRequest(
-      req,
-      handlerDeps(m, admin),
-    );
+    const res = await m.handleRequest(req, handlerDeps(m, admin));
     assertEquals(res.status, 400);
     assertEquals((await res.json()).error, "Unknown action.");
     assertEquals(admin.recorded.length, 0);
@@ -906,44 +944,70 @@ Deno.test("http: unknown actions are rejected with 400", async () => {
   }
 });
 
-// ── 7. CORS / OPTIONS handling ─────────────────────────────────
-Deno.test("cors: OPTIONS preflight returns 200 with expected headers", async () => {
-  const m = await loadModule("cors", HANDLER_ENV);
-  const admin = createFakeAdmin();
-  const res = await m.handleRequest(
-    new Request("https://proj.supabase.co/functions/v1/youtube-oauth", {
-      method: "OPTIONS",
-    }),
-    handlerDeps(m, admin),
-  );
-  assertEquals(res.status, 200);
-  assertEquals(res.headers.get("access-control-allow-origin"), "*");
-  assert((res.headers.get("access-control-allow-methods") ?? "").includes("POST"));
-  assert(
-    (res.headers.get("access-control-allow-headers") ?? "").includes("Authorization"),
-  );
-  assertEquals(admin.recorded.length, 0);
+// ── 7. Token encryption (unit) ─────────────────────────────────
+const CRYPTO_ONLY = { OAUTH_TOKEN_ENC_KEY: TEST_KEY, OAUTH_TOKEN_ENC_KEY_PREV: undefined };
+
+Deno.test("crypto: AES-256-GCM round trip with versioned envelope", async () => {
+  const c = await loadCrypto("rt", CRYPTO_ONLY);
+  const token = "ya29.a0AfH6-test-token-value";
+  const ct = await c.encryptToken(token);
+  assert(ct.startsWith("v1."), "ciphertext must be versioned");
+  assert(ct !== token, "ciphertext must differ from plaintext");
+  assertEquals(await c.decryptToken(ct), token);
 });
 
-Deno.test("cors: JSON responses carry CORS headers", async () => {
-  const m = await loadModule("cors-json", HANDLER_ENV);
-  const admin = createFakeAdmin();
-  const res = await m.handleRequest(
-    new Request(
-      "https://proj.supabase.co/functions/v1/youtube-oauth?action=nope",
-    ),
-    handlerDeps(m, admin),
-  );
-  assertEquals(res.headers.get("access-control-allow-origin"), "*");
-  assert((res.headers.get("content-type") ?? "").includes("application/json"));
+Deno.test("crypto: tampered ciphertext is rejected (tag verification)", async () => {
+  const c = await loadCrypto("tamper", CRYPTO_ONLY);
+  const ct = await c.encryptToken("secret-token");
+  const parts = ct.split(".");
+  parts[2] = "A".repeat(parts[2].length); // corrupt the ciphertext/tag bytes
+  await assertRejects(() => c.decryptToken(parts.join(".")));
 });
 
-// ── 8. Token storage (security finding — characterisation) ─────
-// KNOWN GAP: Google tokens are persisted verbatim under the `encrypted_*`
-// columns; no encryption is applied before storage. This test documents the
-// current behaviour so the gap is tracked. Update it once encryption lands.
-Deno.test("token-storage (finding): tokens are persisted without encryption", async () => {
-  const m = await loadModule("token-storage", PROD_ENV);
+Deno.test("crypto: wrong key is rejected", async () => {
+  const c = await loadCrypto("wrongkey", CRYPTO_ONLY);
+  const ct = await c.encryptToken("secret-token");
+  Deno.env.set("OAUTH_TOKEN_ENC_KEY", WRONG_KEY);
+  Deno.env.delete("OAUTH_TOKEN_ENC_KEY_PREV");
+  await assertRejects(() => c.decryptToken(ct));
+});
+
+Deno.test("crypto: nonces are unique across encryptions", async () => {
+  const c = await loadCrypto("nonce", CRYPTO_ONLY);
+  const a = await c.encryptToken("same-value");
+  const b = await c.encryptToken("same-value");
+  assert(a !== b, "identical plaintext must produce different ciphertext");
+  assert(a.split(".")[1] !== b.split(".")[1], "96-bit IVs must differ");
+});
+
+Deno.test("crypto: version handling and legacy plaintext passthrough", async () => {
+  const c = await loadCrypto("version", CRYPTO_ONLY);
+  // Unknown future version must not be treated as plaintext.
+  await assertRejects(() => c.decryptToken("v2.AAAA.BBBB"));
+  // Legacy plaintext (no envelope) is returned unchanged.
+  assertEquals(await c.decryptToken("legacy-plaintext"), "legacy-plaintext");
+  assert(!c.isEncryptedToken("legacy-plaintext"));
+  assert(c.isEncryptedToken("v1.x.y"));
+});
+
+Deno.test("crypto: missing/invalid key fails closed (no plaintext fallback)", async () => {
+  const c = await loadCrypto("nokey", {
+    OAUTH_TOKEN_ENC_KEY: undefined,
+    OAUTH_TOKEN_ENC_KEY_PREV: undefined,
+  });
+  await assertRejects(() => c.encryptToken("secret-token"));
+
+  const bad = await loadCrypto("badkey", {
+    OAUTH_TOKEN_ENC_KEY: btoa("too-short"),
+    OAUTH_TOKEN_ENC_KEY_PREV: undefined,
+  });
+  await assertRejects(() => bad.encryptToken("secret-token"));
+});
+
+// ── 8. Token encryption (integration) ──────────────────────────
+Deno.test("callback: Google tokens are encrypted before persistence", async () => {
+  const m = await loadModule("cb-encrypt", PROD_ENV);
+  const c = await loadCrypto("cb-encrypt", CRYPTO_ONLY);
   const state = validState(m);
   const admin = createFakeAdmin(connectedSeed(state));
   const restore = stubFetch(GOOGLE_ROUTES);
@@ -957,8 +1021,178 @@ Deno.test("token-storage (finding): tokens are persisted without encryption", as
     restore();
   }
 
-  const persisted = lastOp(admin, "connected_accounts", "update")!.values as Row;
-  // Despite the column names, the raw Google tokens are written as-is.
-  assertEquals(persisted.encrypted_access_token, "AT");
-  assertEquals(persisted.encrypted_refresh_token, "RT");
+  const values = lastOp(admin, "connected_accounts", "update")!.values as Row;
+  const storedAccess = values.encrypted_access_token as string;
+  const storedRefresh = values.encrypted_refresh_token as string;
+  assert(storedAccess.startsWith("v1."), "access token must be ciphertext");
+  assert(storedRefresh.startsWith("v1."), "refresh token must be ciphertext");
+  assert(storedAccess !== "AT", "raw access token must not be stored");
+  // Round-trips back to the original Google values.
+  assertEquals(await c.decryptToken(storedAccess), "AT");
+  assertEquals(await c.decryptToken(storedRefresh), "RT");
+});
+
+Deno.test("disconnect: tokens are decrypted before Google revocation", async () => {
+  const m = await loadModule("disc-decrypt", HANDLER_ENV);
+  const c = await loadCrypto("disc-decrypt", CRYPTO_ONLY);
+  const encAccess = await c.encryptToken("ACCESS-SECRET");
+  const encRefresh = await c.encryptToken("REFRESH-SECRET");
+  const admin = createFakeAdmin({
+    workspaces: [{ id: "w1", owner_id: "u1" }],
+    connected_accounts: [{
+      id: "a1",
+      workspace_id: "w1",
+      platform: "YouTube",
+      status: "connected",
+      encrypted_access_token: encAccess,
+      encrypted_refresh_token: encRefresh,
+    }],
+    youtube_channels: [],
+  });
+  const spy = stubFetchRecording([
+    ["/auth/v1/user", () => jsonRes(CANNED_USER)],
+    ["oauth2.googleapis.com/revoke", () => new Response(null, { status: 200 })],
+  ]);
+  try {
+    const req = new Request(
+      "https://proj.supabase.co/functions/v1/youtube-oauth?action=disconnect",
+      { method: "POST", headers: { Authorization: "Bearer valid-token" } },
+    );
+    const res = await m.handleRequest(req, handlerDeps(m, admin));
+    assertEquals(res.status, 200);
+  } finally {
+    spy.restore();
+  }
+  const revokeCalls = spy.calls.filter((u) => u.includes("/revoke"));
+  assertEquals(revokeCalls.length, 2, "access + refresh tokens revoked");
+  assert(revokeCalls.some((u) => u.includes("ACCESS-SECRET")));
+  assert(revokeCalls.some((u) => u.includes("REFRESH-SECRET")));
+  assert(
+    !revokeCalls.some((u) => u.includes("v1.")),
+    "ciphertext must never be sent to Google",
+  );
+});
+
+Deno.test("fail-closed: callback does not persist when the encryption key is missing", async () => {
+  const m = await loadModule("fail-closed", {
+    ...PROD_ENV,
+    OAUTH_TOKEN_ENC_KEY: undefined,
+  });
+  const state = validState(m);
+  const admin = createFakeAdmin(connectedSeed(state));
+  const restore = stubFetch(GOOGLE_ROUTES);
+  try {
+    await assertRejects(() =>
+      m.handleOAuthCallback(admin as never, {
+        code: "auth-code",
+        state,
+        error: null,
+      })
+    );
+  } finally {
+    restore();
+  }
+  assert(
+    !hasOp(admin, "connected_accounts", "update"),
+    "no token write may occur without a valid key",
+  );
+});
+
+Deno.test("leak: tokens never appear in responses or logs", async () => {
+  const m = await loadModule("leak", HANDLER_ENV);
+  const admin = createFakeAdmin({
+    workspaces: [{ id: "w1", owner_id: "u1" }],
+    connected_accounts: [{
+      id: "a1",
+      workspace_id: "w1",
+      platform: "YouTube",
+      status: "connected",
+      encrypted_access_token: "AT-CANARY",
+      encrypted_refresh_token: "RT-CANARY",
+    }],
+    youtube_channels: [],
+  });
+  const errors = captureConsoleErrors();
+  const restore = stubFetch([
+    ["/auth/v1/user", () => jsonRes(CANNED_USER)],
+    ["oauth2.googleapis.com/revoke", () => new Response(null, { status: 200 })],
+  ]);
+  let body = "";
+  try {
+    const req = new Request(
+      "https://proj.supabase.co/functions/v1/youtube-oauth?action=disconnect",
+      { method: "POST", headers: { Authorization: "Bearer valid-token" } },
+    );
+    const res = await m.handleRequest(req, handlerDeps(m, admin));
+    body = await res.text();
+  } finally {
+    restore();
+    errors.restore();
+  }
+  assert(!body.includes("CANARY"), "response must not contain tokens");
+  assert(
+    !JSON.stringify(errors.calls).includes("CANARY"),
+    "logs must not contain tokens",
+  );
+});
+
+// ── 9. CORS / OPTIONS handling ─────────────────────────────────
+Deno.test("cors: OPTIONS reflects an allowed origin and drops the wildcard", async () => {
+  const m = await loadModule("cors-opt", HANDLER_ENV);
+  const admin = createFakeAdmin();
+  const res = await m.handleRequest(
+    new Request("https://proj.supabase.co/functions/v1/youtube-oauth", {
+      method: "OPTIONS",
+      headers: { Origin: "https://app.example.com" },
+    }),
+    handlerDeps(m, admin),
+  );
+  assertEquals(res.status, 200);
+  assertEquals(
+    res.headers.get("access-control-allow-origin"),
+    "https://app.example.com",
+  );
+  assert((res.headers.get("vary") ?? "").includes("Origin"));
+  assert(
+    (res.headers.get("access-control-allow-headers") ?? "").includes(
+      "Authorization",
+    ),
+  );
+});
+
+Deno.test("cors: unapproved browser origin is rejected", async () => {
+  const m = await loadModule("cors-block", HANDLER_ENV);
+  const admin = createFakeAdmin();
+  const res = await m.handleRequest(
+    new Request(
+      "https://proj.supabase.co/functions/v1/youtube-oauth?action=auth&origin=https://app.example.com",
+      {
+        headers: {
+          Origin: "https://evil.example.com",
+          Authorization: "Bearer valid-token",
+        },
+      },
+    ),
+    handlerDeps(m, admin),
+  );
+  assertEquals(res.status, 403);
+  assertEquals(res.headers.get("access-control-allow-origin"), null);
+  assertEquals(admin.recorded.length, 0);
+});
+
+Deno.test("cors: JSON responses omit the wildcard and reflect allowed origins", async () => {
+  const m = await loadModule("cors-json", HANDLER_ENV);
+  const admin = createFakeAdmin();
+  const res = await m.handleRequest(
+    new Request(
+      "https://proj.supabase.co/functions/v1/youtube-oauth?action=nope",
+      { headers: { Origin: "https://app.example.com" } },
+    ),
+    handlerDeps(m, admin),
+  );
+  assertEquals(
+    res.headers.get("access-control-allow-origin"),
+    "https://app.example.com",
+  );
+  assert((res.headers.get("content-type") ?? "").includes("application/json"));
 });
