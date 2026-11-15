@@ -37,9 +37,10 @@ const ICON_MAP: Record<string, LucideIcon> = {
 
 interface LandingPageProps {
   onNavigate: (page: Page) => void;
+  onEnterDemo: () => void;
 }
 
-export function LandingPage({ onNavigate }: LandingPageProps) {
+export function LandingPage({ onNavigate, onEnterDemo }: LandingPageProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   return (
@@ -127,7 +128,7 @@ export function LandingPage({ onNavigate }: LandingPageProps) {
                 size="lg"
                 variant="outline"
                 className="bg-white/10 border-white/20 text-white hover:bg-white/20"
-                onClick={() => onNavigate('auth')}
+                onClick={onEnterDemo}
               >
                 <Play className="w-4 h-4" />
                 View Demo

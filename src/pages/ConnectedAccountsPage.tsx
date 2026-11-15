@@ -13,6 +13,7 @@ import {
   disconnectYouTube,
 } from '@/lib/connectedAccounts';
 import { useAuth } from '@/lib/auth';
+import { PLATFORMS } from '@/data/sampleData';
 import {
   Link2,
   Info,
@@ -44,8 +45,17 @@ const ERROR_MESSAGES: Record<string, string> = {
 
 const DEMO_PLATFORMS: Platform[] = ['Instagram', 'Facebook', 'TikTok', 'X', 'LinkedIn'];
 
+// Sample platform cards rendered in demo mode. Built entirely from local data —
+// no Supabase read, no OAuth, no token access.
+const SAMPLE_DEMO_PLATFORMS: PlatformInfo[] = PLATFORMS.map((platform) => ({
+  platform,
+  status: 'demo',
+  account: null,
+  channel: null,
+}));
+
 export function ConnectedAccountsPage() {
-  const { user } = useAuth();
+  const { demo } = useAuth();
   const [platforms, setPlatforms] = useState<PlatformInfo[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [connectingYouTube, setConnectingYouTube] = useState(false);
@@ -55,6 +65,12 @@ export function ConnectedAccountsPage() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    // Demo mode never touches Supabase — it renders local sample cards only.
+    if (demo) {
+      setPlatforms(SAMPLE_DEMO_PLATFORMS);
+      setLoading(false);
+      return;
+    }
     const { data, error } = await fetchConnectedAccounts();
     if (error) {
       addToast('error', error);
@@ -62,7 +78,7 @@ export function ConnectedAccountsPage() {
       setPlatforms(data);
     }
     setLoading(false);
-  }, [addToast]);
+  }, [addToast, demo]);
 
   useEffect(() => {
     load();
@@ -89,6 +105,11 @@ export function ConnectedAccountsPage() {
   }, [addToast, load]);
 
   const handleConnectYouTube = async () => {
+    // Demo mode must never start a real Google OAuth flow.
+    if (demo) {
+      addToast('info', 'Demo mode: connecting real accounts is disabled.');
+      return;
+    }
     // Open the popup synchronously (within the click gesture) so the browser
     // does not block it. We navigate the already-opened window directly once we
     // have the URL — no document.write and no injected inline script, both of
@@ -114,6 +135,12 @@ export function ConnectedAccountsPage() {
 
   const handleDisconnect = async () => {
     if (!disconnectTarget) return;
+    // Demo mode must never call the real disconnect / token-removal endpoint.
+    if (demo) {
+      addToast('info', 'Demo mode: disconnecting real accounts is disabled.');
+      setDisconnectTarget(null);
+      return;
+    }
     setDisconnecting(true);
     const { error } = await disconnectYouTube();
     if (error) {
@@ -168,6 +195,7 @@ export function ConnectedAccountsPage() {
             <PlatformCard
               key={info.platform}
               info={info}
+              demo={demo}
               connectingYouTube={connectingYouTube}
               onConnectYouTube={handleConnectYouTube}
               onDisconnect={() => setDisconnectTarget(info)}
@@ -235,6 +263,7 @@ export function ConnectedAccountsPage() {
 
 interface PlatformCardProps {
   info: PlatformInfo;
+  demo: boolean;
   connectingYouTube: boolean;
   onConnectYouTube: () => void;
   onDisconnect: () => void;
@@ -242,6 +271,7 @@ interface PlatformCardProps {
 
 function PlatformCard({
   info,
+  demo,
   connectingYouTube,
   onConnectYouTube,
   onDisconnect,
@@ -337,7 +367,12 @@ function PlatformCard({
               ? 'Integration coming soon'
               : 'Connect to start moderating'}
         </div>
-        {isYouTube && status === 'connected' ? (
+        {demo ? (
+          <Button size="sm" variant="outline" disabled>
+            <Link2 className="w-3.5 h-3.5" />
+            Demo Account
+          </Button>
+        ) : isYouTube && status === 'connected' ? (
           <Button size="sm" variant="outline" onClick={onDisconnect}>
             <XCircle className="w-3.5 h-3.5" />
             Disconnect
