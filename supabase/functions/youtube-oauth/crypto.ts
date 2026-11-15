@@ -60,9 +60,57 @@ async function importKey(raw: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
   ]);
 }
 
-// True when the value carries a recognised versioned envelope (vN.<...>).
+// Classification of a stored token value. Shared by decryption and the
+// migration script, which must never silently skip malformed ciphertext.
+export type StoredTokenKind = "empty" | "plaintext" | "encrypted" | "invalid";
+
+export interface StoredTokenClassification {
+  kind: StoredTokenKind;
+  reason?: string;
+}
+
+// Classifies a stored token:
+//   empty      — null/undefined/"" (nothing stored)
+//   plaintext  — no versioned envelope (legacy pre-encryption value)
+//   encrypted  — a well-formed, supported versioned envelope
+//   invalid    — looks versioned but is malformed or an unsupported version
+export function classifyStoredToken(
+  value: string | null | undefined,
+): StoredTokenClassification {
+  if (value == null || value === "") return { kind: "empty" };
+
+  const match = value.match(ENVELOPE_PATTERN);
+  if (!match) return { kind: "plaintext" };
+
+  if (Number(match[1]) !== VERSION_NUMBER) {
+    return {
+      kind: "invalid",
+      reason: `unsupported ciphertext version v${match[1]}`,
+    };
+  }
+
+  const parts = value.split(".");
+  if (parts.length !== 3) {
+    return { kind: "invalid", reason: "malformed ciphertext envelope" };
+  }
+
+  const iv = base64UrlToBytes(parts[1]);
+  if (!iv || iv.length !== IV_BYTES) {
+    return { kind: "invalid", reason: "invalid nonce" };
+  }
+
+  const ciphertext = base64UrlToBytes(parts[2]);
+  if (!ciphertext || ciphertext.length < TAG_BITS / 8) {
+    return { kind: "invalid", reason: "invalid ciphertext body" };
+  }
+
+  return { kind: "encrypted" };
+}
+
+// True only for a well-formed, supported versioned envelope. A value that only
+// looks versioned (malformed structure or unsupported version) is NOT encrypted.
 export function isEncryptedToken(value: string | null | undefined): boolean {
-  return typeof value === "string" && ENVELOPE_PATTERN.test(value);
+  return classifyStoredToken(value).kind === "encrypted";
 }
 
 // Encrypts a token with a fresh random nonce. Throws when the key is missing or

@@ -987,7 +987,10 @@ Deno.test("crypto: version handling and legacy plaintext passthrough", async () 
   // Legacy plaintext (no envelope) is returned unchanged.
   assertEquals(await c.decryptToken("legacy-plaintext"), "legacy-plaintext");
   assert(!c.isEncryptedToken("legacy-plaintext"));
-  assert(c.isEncryptedToken("v1.x.y"));
+  // Strict validation: a real envelope is recognised, a malformed one is not.
+  assert(c.isEncryptedToken(await c.encryptToken("token")));
+  assert(!c.isEncryptedToken("v1.x.y"));
+  assert(!c.isEncryptedToken("v2.AAAA.BBBB"));
 });
 
 Deno.test("crypto: missing/invalid key fails closed (no plaintext fallback)", async () => {
