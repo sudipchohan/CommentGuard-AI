@@ -1,2 +1,6 @@
+# JWT verification is disabled at the gateway ONLY for this function so Google's
+# browser redirect to ?action=callback (which carries no Supabase Authorization
+# header) can complete. Application-level authentication is still enforced in the
+# function itself for the authenticated actions (auth, disconnect).
 [functions.youtube-oauth]
-verify_jwt = true
+verify_jwt = false

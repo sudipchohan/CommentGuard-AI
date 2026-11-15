@@ -93,6 +93,25 @@ const PROD_ENV = {
 
 const DENIED = "access_denied";
 
+// ── 0. Gateway config: JWT disabled only for this function ─────
+Deno.test("config: verify_jwt is disabled only for youtube-oauth", async () => {
+  const cfg = await Deno.readTextFile(
+    new URL("../supabase/config.toml", import.meta.url),
+  );
+  const section = cfg.match(/\[functions\.youtube-oauth\]([\s\S]*?)(?:\n\[|$)/);
+  assert(section, "youtube-oauth function config section must exist");
+  assert(
+    /verify_jwt\s*=\s*false/.test(section![1]),
+    "youtube-oauth must set verify_jwt = false",
+  );
+  // The rest of the file must not globally disable JWT verification.
+  const outsideSection = cfg.replace(/\[functions\.youtube-oauth\]([\s\S]*?)(?:\n\[|$)/, "");
+  assert(
+    !/verify_jwt\s*=\s*false/.test(outsideSection),
+    "JWT verification must not be disabled globally",
+  );
+});
+
 // ── 1. Origin allowlist (production) ───────────────────────────
 Deno.test("origin: production requires explicit APP_ORIGINS listing", async () => {
   const m = await loadModule("prod-allowlist", PROD_ENV);
