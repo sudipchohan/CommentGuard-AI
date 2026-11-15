@@ -13,9 +13,13 @@ import {
 import {
   type BackfillReport,
   type ConnectedAccountRow,
+  createSupabaseTokenStore,
   hasUnresolvedFailures,
   parseBatchSize,
   runBackfill,
+  type StoreError,
+  type SupabaseLikeClient,
+  type SupabaseLikeQuery,
   type TokenStore,
 } from "../scripts/backfill-encrypt-tokens.ts";
 
@@ -95,6 +99,155 @@ class FakeStore implements TokenStore {
 
 const isEnvelope = (value: string | null) =>
   typeof value === "string" && value.startsWith("v1.");
+
+// ── Real Supabase adapter test doubles ─────────────────────────
+// These exercise `createSupabaseTokenStore` itself (not just the fake store),
+// so the actual OCC query the migration issues is verified end to end.
+
+type QueryResult = { data: unknown; error: StoreError | null };
+
+// In-memory table that evaluates the filters the adapter builds, mirroring SQL
+// semantics: `IS NULL`/`IS value` compares by identity, while `=` never matches
+// NULL (so a wrongly-generated `.eq(col, null)` would wrongly affect 0 rows).
+class MemoryQuery implements SupabaseLikeQuery {
+  private op: "select" | "update" | null = null;
+  private updateValues: Record<string, unknown> | null = null;
+  private filters: Array<{ type: "eq" | "is"; column: string; value: unknown }> = [];
+  private orderBy: { column: string; ascending: boolean } | null = null;
+  private bounds: { from: number; to: number } | null = null;
+
+  constructor(private readonly client: MemoryClient) {}
+
+  select(): SupabaseLikeQuery {
+    this.op = this.op ?? "select";
+    return this;
+  }
+  order(column: string, options: { ascending: boolean }): SupabaseLikeQuery {
+    this.orderBy = { column, ascending: options.ascending };
+    return this;
+  }
+  range(from: number, to: number): SupabaseLikeQuery {
+    this.bounds = { from, to };
+    return this;
+  }
+  update(values: Record<string, unknown>): SupabaseLikeQuery {
+    this.op = "update";
+    this.updateValues = values;
+    return this;
+  }
+  eq(column: string, value: unknown): SupabaseLikeQuery {
+    this.filters.push({ type: "eq", column, value });
+    return this;
+  }
+  is(column: string, value: unknown): SupabaseLikeQuery {
+    this.filters.push({ type: "is", column, value });
+    return this;
+  }
+
+  then<TResult1 = QueryResult, TResult2 = never>(
+    onfulfilled?:
+      | ((value: QueryResult) => TResult1 | PromiseLike<TResult1>)
+      | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+  ): PromiseLike<TResult1 | TResult2> {
+    return Promise.resolve(this.execute()).then(onfulfilled, onrejected);
+  }
+
+  private matches(row: ConnectedAccountRow): boolean {
+    const record = row as unknown as Record<string, unknown>;
+    return this.filters.every((f) => {
+      const current = record[f.column];
+      if (f.type === "is") {
+        return f.value === null ? current === null : current === f.value;
+      }
+      return f.value === null ? false : current === f.value; // `= NULL` never matches
+    });
+  }
+
+  private execute(): QueryResult {
+    if (this.op === "update") {
+      const matched = this.client.rows.filter((r) => this.matches(r));
+      if (matched.some((r) => this.client.updateErrors.has(r.id))) {
+        return { data: null, error: { message: "db error" } };
+      }
+      for (const r of matched) Object.assign(r, this.updateValues);
+      return { data: matched.map((r) => ({ id: r.id })), error: null };
+    }
+
+    let rows = [...this.client.rows];
+    if (this.orderBy) {
+      const { column, ascending } = this.orderBy;
+      rows.sort((a, b) => {
+        const av = (a as unknown as Record<string, string>)[column];
+        const bv = (b as unknown as Record<string, string>)[column];
+        const cmp = av < bv ? -1 : av > bv ? 1 : 0;
+        return ascending ? cmp : -cmp;
+      });
+    }
+    if (this.bounds) rows = rows.slice(this.bounds.from, this.bounds.to + 1);
+
+    const result = rows.map((r) => ({ ...r }));
+    const hook = this.client.onAfterSelect;
+    this.client.onAfterSelect = null;
+    hook?.();
+    return { data: result, error: null };
+  }
+}
+
+class MemoryClient implements SupabaseLikeClient {
+  rows: ConnectedAccountRow[];
+  updateErrors = new Set<string>();
+  // Fires once after the first page read, to simulate a concurrent writer that
+  // mutates a row between the read and the optimistic update.
+  onAfterSelect: (() => void) | null = null;
+
+  constructor(rows: ConnectedAccountRow[]) {
+    this.rows = rows.map((r) => ({ ...r }));
+  }
+  from(): SupabaseLikeQuery {
+    return new MemoryQuery(this);
+  }
+}
+
+// Records every builder call so the generated query can be asserted literally.
+class RecordingQuery implements SupabaseLikeQuery {
+  calls: Array<[method: string, ...args: unknown[]]> = [];
+  result: QueryResult = { data: [{ id: "acct-1" }], error: null };
+
+  select(columns?: string): SupabaseLikeQuery {
+    this.calls.push(["select", columns]);
+    return this;
+  }
+  order(column: string, options: { ascending: boolean }): SupabaseLikeQuery {
+    this.calls.push(["order", column, options.ascending]);
+    return this;
+  }
+  range(from: number, to: number): SupabaseLikeQuery {
+    this.calls.push(["range", from, to]);
+    return this;
+  }
+  update(values: Record<string, unknown>): SupabaseLikeQuery {
+    this.calls.push(["update", values]);
+    return this;
+  }
+  eq(column: string, value: unknown): SupabaseLikeQuery {
+    this.calls.push(["eq", column, value]);
+    return this;
+  }
+  is(column: string, value: unknown): SupabaseLikeQuery {
+    this.calls.push(["is", column, value]);
+    return this;
+  }
+
+  then<TResult1 = QueryResult, TResult2 = never>(
+    onfulfilled?:
+      | ((value: QueryResult) => TResult1 | PromiseLike<TResult1>)
+      | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+  ): PromiseLike<TResult1 | TResult2> {
+    return Promise.resolve(this.result).then(onfulfilled, onrejected);
+  }
+}
 
 // ── Classifier ─────────────────────────────────────────────────
 Deno.test("classify: empty / plaintext / encrypted / invalid", async () => {
@@ -424,3 +577,146 @@ Deno.test("parseBatchSize: flag, inline flag and default", () => {
   assertEquals(parseBatchSize(["--batch-size", "250"]), 250);
   assertEquals(parseBatchSize(["--batch-size=0"]), 500);
 });
+
+// ── Supabase adapter: generated OCC query ──────────────────────
+Deno.test("adapter query: guards id plus BOTH original token values", async () => {
+  const q = new RecordingQuery();
+  const store = createSupabaseTokenStore({ from: () => q });
+
+  const res = await store.updateIfUnchanged(
+    "acct-1",
+    { encrypted_access_token: "AT-a", encrypted_refresh_token: "RT-a" },
+    { encrypted_access_token: "v1.enc.at" },
+  );
+
+  assertEquals(res, { affected: 1, error: null });
+  const has = (method: string, column?: string, value?: unknown) =>
+    q.calls.some((c) =>
+      c[0] === method && (column === undefined || c[1] === column) &&
+      (value === undefined || c[2] === value)
+    );
+
+  assert(has("update"));
+  assert(has("eq", "id", "acct-1"));
+  // Both token columns are compared to the values read from the DB.
+  assert(has("eq", "encrypted_access_token", "AT-a"));
+  assert(has("eq", "encrypted_refresh_token", "RT-a"));
+  assert(has("select", "id")); // affected-row verification
+});
+
+Deno.test("adapter query: a null original is guarded with is(), never eq()", async () => {
+  const q = new RecordingQuery();
+  const store = createSupabaseTokenStore({ from: () => q });
+
+  await store.updateIfUnchanged(
+    "acct-1",
+    { encrypted_access_token: null, encrypted_refresh_token: "RT-a" },
+    { encrypted_refresh_token: "v1.enc.rt" },
+  );
+
+  assert(
+    q.calls.some((c) =>
+      c[0] === "is" && c[1] === "encrypted_access_token" && c[2] === null
+    ),
+  );
+  // `= NULL` is never valid SQL, so no eq() may be emitted for a null original.
+  assert(
+    !q.calls.some((c) => c[0] === "eq" && c[1] === "encrypted_access_token"),
+  );
+  assert(
+    q.calls.some((c) =>
+      c[0] === "eq" && c[1] === "encrypted_refresh_token" && c[2] === "RT-a"
+    ),
+  );
+});
+
+Deno.test("adapter query: affected count comes from the returned rows; errors surface", async () => {
+  const q = new RecordingQuery();
+  const store = createSupabaseTokenStore({ from: () => q });
+
+  q.result = { data: [], error: null };
+  assertEquals(
+    (await store.updateIfUnchanged("a", {
+      encrypted_access_token: "x",
+      encrypted_refresh_token: null,
+    }, {})).affected,
+    0,
+  );
+
+  q.result = { data: null, error: { message: "boom" } };
+  const failed = await store.updateIfUnchanged("a", {
+    encrypted_access_token: "x",
+    encrypted_refresh_token: null,
+  }, {});
+  assertEquals(failed.affected, 0);
+  assertEquals(failed.error?.message, "boom");
+});
+
+// ── Supabase adapter: OCC behaviour through runBackfill ────────
+Deno.test("adapter OCC: concurrent token change after read is a conflict, not an overwrite", async () => {
+  const client = new MemoryClient([row("a", "AT-a", "RT-a")]);
+  // Another writer changes the row between this run's read and its update.
+  client.onAfterSelect = () => {
+    client.rows[0].encrypted_access_token = "CHANGED-EXTERNALLY";
+  };
+  const store = createSupabaseTokenStore(client);
+
+  const report = await runBackfill({
+    apply: true,
+    batchSize: 100,
+    encrypt,
+    store,
+    log: noopLog,
+  });
+
+  assertEquals(report.conflicts, ["a"]);
+  assertEquals(report.encrypted, 0);
+  assertEquals(client.rows[0].encrypted_access_token, "CHANGED-EXTERNALLY");
+  assert(hasUnresolvedFailures(report));
+});
+
+Deno.test("adapter OCC: null original is guarded correctly when the column changes", async () => {
+  const client = new MemoryClient([row("a", "AT-a", null)]);
+  client.onAfterSelect = () => {
+    // The previously-null refresh token gains a value; the `IS NULL` guard must
+    // stop the write so the concurrent value is preserved.
+    client.rows[0].encrypted_refresh_token = "RACE-REFRESH";
+  };
+  const store = createSupabaseTokenStore(client);
+
+  const report = await runBackfill({
+    apply: true,
+    batchSize: 100,
+    encrypt,
+    store,
+    log: noopLog,
+  });
+
+  assertEquals(report.conflicts, ["a"]);
+  assertEquals(report.encrypted, 0);
+  assertEquals(client.rows[0].encrypted_refresh_token, "RACE-REFRESH");
+  assertEquals(client.rows[0].encrypted_access_token, "AT-a");
+  assert(hasUnresolvedFailures(report));
+});
+
+Deno.test("adapter OCC: partial update failure increments the failure counter", async () => {
+  const client = new MemoryClient([row("a", "AT-a", null), row("b", "AT-b", null)]);
+  client.updateErrors.add("a");
+  const store = createSupabaseTokenStore(client);
+
+  const report = await runBackfill({
+    apply: true,
+    batchSize: 100,
+    encrypt,
+    store,
+    log: noopLog,
+  });
+
+  assertEquals(report.failures, ["a"]);
+  assertEquals(report.conflicts, []);
+  assertEquals(report.encrypted, 1);
+  assert(isEnvelope(client.rows[1].encrypted_access_token));
+  assert(!isEnvelope(client.rows[0].encrypted_access_token));
+  assert(hasUnresolvedFailures(report));
+});
+
