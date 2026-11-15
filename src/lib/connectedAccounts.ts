@@ -73,7 +73,8 @@ export async function initiateYouTubeConnect(): Promise<{
     return { authUrl: null, error: 'You must be signed in to connect an account.' };
   }
 
-  const functionUrl = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/youtube-oauth?action=auth`;
+  const origin = encodeURIComponent(window.location.origin);
+  const functionUrl = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/youtube-oauth?action=auth&origin=${origin}`;
   const response = await fetch(functionUrl, {
     headers: {
       Authorization: `Bearer ${sessionData.session.access_token}`,

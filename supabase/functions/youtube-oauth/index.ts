@@ -17,11 +17,62 @@ const YOUTUBE_SCOPES = [
   "https://www.googleapis.com/auth/youtube.force-ssl",
 ];
 
+// Explicit allowlist of application origins permitted as OAuth redirect targets.
+// Configure with the APP_ORIGINS secret (comma-separated). Loopback origins are
+// always permitted to support local development.
+const ALLOWED_ORIGINS: string[] = (Deno.env.get("APP_ORIGINS") ?? "")
+  .split(",")
+  .map((value) => value.trim())
+  .filter((value) => value.length > 0);
+
+function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(origin);
+    return (
+      protocol === "http:" &&
+      (hostname === "localhost" ||
+        hostname === "127.0.0.1" ||
+        hostname === "::1" ||
+        hostname === "[::1]")
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Resolve a validated application origin. Returns null when the value is not a
+// well-formed origin or is not present in the allowlist.
+function resolveAllowedOrigin(raw: string | null): string | null {
+  if (!raw) return null;
+  let origin: string;
+  try {
+    origin = new URL(raw).origin;
+  } catch {
+    return null;
+  }
+  if (origin === "null") return null;
+  if (ALLOWED_ORIGINS.includes(origin)) return origin;
+  if (isLoopbackOrigin(origin)) return origin;
+  return null;
+}
+
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
+}
+
+// Rendered when the callback cannot resolve a trusted application origin. We
+// deliberately do not redirect anywhere in that case (no open redirects).
+function htmlError() {
+  return new Response(
+    '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Connection error</title></head>' +
+      '<body style="font-family:system-ui,sans-serif;padding:2rem;color:#475569">' +
+      "<p>This connection request could not be verified. Please start over from the app.</p>" +
+      "</body></html>",
+    { status: 400, headers: { "Content-Type": "text/html; charset=utf-8" } },
+  );
 }
 
 function getAuthClient(req: Request) {
@@ -57,8 +108,48 @@ async function getWorkspaceId(adminClient: ReturnType<typeof getAdminClient>, us
   return data.id as string;
 }
 
-async function generateState(adminClient: ReturnType<typeof getAdminClient>, userId: string) {
-  const state = crypto.randomUUID() + crypto.randomUUID();
+// ── State token encoding ────────────────────────────────────────
+// The single-use state token carries the validated application origin so the
+// callback knows where to send the browser back without trusting the Referer
+// header or arbitrary query parameters. Format: <base64url(origin)>.<nonce>.
+const STATE_SEPARATOR = ".";
+
+function base64UrlEncode(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlDecode(value: string): string | null {
+  try {
+    const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function buildState(origin: string): string {
+  return `${base64UrlEncode(origin)}${STATE_SEPARATOR}${crypto.randomUUID()}${crypto.randomUUID()}`;
+}
+
+function originFromState(state: string | null): string | null {
+  if (!state) return null;
+  const separatorIndex = state.indexOf(STATE_SEPARATOR);
+  if (separatorIndex <= 0) return null;
+  return base64UrlDecode(state.slice(0, separatorIndex));
+}
+
+async function generateState(
+  adminClient: ReturnType<typeof getAdminClient>,
+  userId: string,
+  origin: string,
+) {
+  const state = buildState(origin);
   await adminClient.from("oauth_states").insert({
     state,
     user_id: userId,
@@ -154,7 +245,6 @@ Deno.serve(async (req: Request) => {
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
   const error = url.searchParams.get("error");
-  const redirectOrigin = url.searchParams.get("origin");
 
   try {
     // ── Step 1: Generate OAuth URL ──────────────────────────────
@@ -165,8 +255,16 @@ Deno.serve(async (req: Request) => {
       const { user } = await getUser(req);
       if (!user) return json({ error: "Unauthorized." }, 401);
 
+      // The application origin is supplied by the client and validated against
+      // the allowlist. It is bound into the single-use state token so the
+      // callback can recover it without trusting Referer or arbitrary params.
+      const appOrigin =
+        resolveAllowedOrigin(url.searchParams.get("origin")) ??
+        resolveAllowedOrigin(req.headers.get("Origin"));
+      if (!appOrigin) return json({ error: "Origin not allowed." }, 400);
+
       const admin = getAdminClient();
-      const stateToken = await generateState(admin, user.id);
+      const stateToken = await generateState(admin, user.id, appOrigin);
       const redirectUri = `${EDGE_FUNCTION_URL}?action=callback`;
 
       const params = new URLSearchParams({
@@ -184,20 +282,28 @@ Deno.serve(async (req: Request) => {
 
     // ── Step 2: OAuth Callback (redirect from Google) ──────────
     if (action === "callback") {
-      const appOrigin = redirectOrigin ||
-        url.searchParams.get("redirect_origin") ||
-        new URL(req.headers.get("referer") ?? "http://localhost:5173").origin;
+      // Recover the application origin from the single-use state token and
+      // re-validate it against the allowlist. Referer and arbitrary query
+      // parameters are never trusted as redirect targets.
+      const appOrigin = resolveAllowedOrigin(originFromState(state));
+
+      const redirectToAccounts = (code: string) => {
+        if (!appOrigin) return htmlError();
+        const target = new URL("/accounts", appOrigin);
+        target.searchParams.set("oauth_error", code);
+        return Response.redirect(target.toString(), 302);
+      };
 
       if (error) {
-        const target = new URL("/accounts", appOrigin);
-        target.searchParams.set("oauth_error", error === "access_denied" ? "denied" : "error");
-        return Response.redirect(target.toString(), 302);
+        return redirectToAccounts(error === "access_denied" ? "denied" : "error");
       }
 
       if (!code || !state) {
-        const target = new URL("/accounts", appOrigin);
-        target.searchParams.set("oauth_error", "invalid_callback");
-        return Response.redirect(target.toString(), 302);
+        return redirectToAccounts("invalid_callback");
+      }
+
+      if (!appOrigin) {
+        return redirectToAccounts("invalid_state");
       }
 
       // Identify the user from the state token
@@ -209,9 +315,7 @@ Deno.serve(async (req: Request) => {
         .maybeSingle();
 
       if (!stateRow) {
-        const target = new URL("/accounts", appOrigin);
-        target.searchParams.set("oauth_error", "invalid_state");
-        return Response.redirect(target.toString(), 302);
+        return redirectToAccounts("invalid_state");
       }
 
       const consumed = await consumeState(admin, state, stateRow.user_id);

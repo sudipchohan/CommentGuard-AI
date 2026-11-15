@@ -89,30 +89,25 @@ export function ConnectedAccountsPage() {
   }, [addToast, load]);
 
   const handleConnectYouTube = async () => {
+    // Open the popup synchronously (within the click gesture) so the browser
+    // does not block it. We navigate the already-opened window directly once we
+    // have the URL — no document.write and no injected inline script, both of
+    // which are blocked inside sandboxed/embedded previews.
     const popup = window.open('', '_blank', 'width=500,height=650');
     setConnectingYouTube(true);
     const { authUrl, error } = await initiateYouTubeConnect();
-    if (error) {
+
+    if (error || !authUrl) {
       popup?.close();
-      addToast('error', error);
+      addToast('error', error ?? 'Could not generate the authorization URL.');
       setConnectingYouTube(false);
       return;
     }
-    if (authUrl && popup) {
-      try {
-        popup.document.write(
-          '<!DOCTYPE html><html><head><title>Connecting to Google…</title></head>' +
-            '<body style="display:flex;align-items:center;justify-content:center;height:100vh;margin:0;font-family:system-ui,sans-serif;color:#475569">' +
-            '<p>Redirecting to Google…</p>' +
-            '<script>window.location.replace(' + JSON.stringify(authUrl) + ');<\/script>' +
-            '</body></html>',
-        );
-        popup.document.close();
-      } catch {
-        popup.close();
-        window.location.href = authUrl;
-      }
-    } else if (authUrl) {
+
+    if (popup) {
+      popup.location.href = authUrl;
+    } else {
+      // Popup was blocked by the browser — fall back to a full-page redirect.
       window.location.href = authUrl;
     }
   };
