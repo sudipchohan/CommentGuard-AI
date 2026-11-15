@@ -263,22 +263,29 @@ export function createSupabaseTokenStore(client: SupabaseLikeClient): TokenStore
       };
     },
     async updateIfUnchanged(id, original, patch) {
+      // Preserve both token values captured from the initial page read.
+      const accessValue = original.encrypted_access_token;
+      const refreshValue = original.encrypted_refresh_token;
+
+      // Optimistic lock: the update is applied only when BOTH original token
+      // columns still hold the exact values read earlier. A null is matched
+      // with `is`, a value with `eq`; either mismatch filters the row out, so
+      // concurrent edits affect zero rows instead of being overwritten.
       let query = client
         .from("connected_accounts")
         .update(patch)
         .eq("id", id);
-      // Guard every original token value. A null is matched with `is`, a value
-      // with `eq`, so the update only lands when BOTH original values still
-      // match; a row changed since the read affects zero rows.
-      for (const column of TOKEN_COLUMNS) {
-        const value = original[column];
-        query = value === null
-          ? query.is(column, null)
-          : query.eq(column, value);
-      }
-      // `maybeSingle` returns the updated id, or null when no row matched a
-      // concurrent change. Zero rows therefore stays a conflict, never a
-      // silent overwrite or a phantom success.
+
+      query = accessValue === null
+        ? query.is("encrypted_access_token", null)
+        : query.eq("encrypted_access_token", accessValue);
+
+      query = refreshValue === null
+        ? query.is("encrypted_refresh_token", null)
+        : query.eq("encrypted_refresh_token", refreshValue);
+
+      // `maybeSingle` returns the affected row id, or null when no row matched
+      // (a concurrent change). A null result is a conflict, never a success.
       const { data, error } = await query.select("id").maybeSingle();
       return {
         affected: data ? 1 : 0,

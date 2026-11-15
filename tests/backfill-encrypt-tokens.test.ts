@@ -647,27 +647,44 @@ Deno.test("adapter query: a null original is guarded with is(), never eq()", asy
   );
 });
 
-Deno.test("adapter query: maybeSingle drives affected; a null row is a conflict, not a success", async () => {
+Deno.test("adapter: a returned row id means the guarded update affected one row", async () => {
   const q = new RecordingQuery();
   const store = createSupabaseTokenStore({ from: () => q });
-  const original = {
-    encrypted_access_token: "x",
-    encrypted_refresh_token: null,
-  };
-
-  // maybeSingle returns an object when the guarded row still matched.
   q.result = { data: { id: "a" }, error: null };
-  assertEquals((await store.updateIfUnchanged("a", original, {})).affected, 1);
 
-  // ...and null when no row matched (a concurrent change): zero affected.
+  const res = await store.updateIfUnchanged(
+    "a",
+    { encrypted_access_token: "x", encrypted_refresh_token: null },
+    {},
+  );
+  assertEquals(res, { affected: 1, error: null });
+});
+
+Deno.test("adapter: no matching row (maybeSingle null) is zero affected, not a success", async () => {
+  const q = new RecordingQuery();
+  const store = createSupabaseTokenStore({ from: () => q });
   q.result = { data: null, error: null };
-  assertEquals((await store.updateIfUnchanged("a", original, {})).affected, 0);
 
-  // Database errors surface separately from conflicts.
+  const res = await store.updateIfUnchanged(
+    "a",
+    { encrypted_access_token: "x", encrypted_refresh_token: "y" },
+    {},
+  );
+  assertEquals(res, { affected: 0, error: null });
+});
+
+Deno.test("adapter: a database error is reported separately from a conflict", async () => {
+  const q = new RecordingQuery();
+  const store = createSupabaseTokenStore({ from: () => q });
   q.result = { data: null, error: { message: "boom" } };
-  const failed = await store.updateIfUnchanged("a", original, {});
-  assertEquals(failed.affected, 0);
-  assertEquals(failed.error?.message, "boom");
+
+  const res = await store.updateIfUnchanged(
+    "a",
+    { encrypted_access_token: "x", encrypted_refresh_token: null },
+    {},
+  );
+  assertEquals(res.affected, 0);
+  assertEquals(res.error?.message, "boom");
 });
 
 // ── Supabase adapter: OCC behaviour through runBackfill ────────
