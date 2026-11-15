@@ -89,14 +89,18 @@ export function ConnectedAccountsPage() {
   }, [addToast, load]);
 
   const handleConnectYouTube = async () => {
+    const popup = window.open('', '_blank', 'width=500,height=650');
     setConnectingYouTube(true);
     const { authUrl, error } = await initiateYouTubeConnect();
     if (error) {
+      popup?.close();
       addToast('error', error);
       setConnectingYouTube(false);
       return;
     }
-    if (authUrl) {
+    if (authUrl && popup) {
+      popup.location.href = authUrl;
+    } else if (authUrl) {
       window.location.href = authUrl;
     }
   };
