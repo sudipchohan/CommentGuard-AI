@@ -99,7 +99,19 @@ export function ConnectedAccountsPage() {
       return;
     }
     if (authUrl && popup) {
-      popup.location.href = authUrl;
+      try {
+        popup.document.write(
+          '<!DOCTYPE html><html><head><title>Connecting to Google…</title></head>' +
+            '<body style="display:flex;align-items:center;justify-content:center;height:100vh;margin:0;font-family:system-ui,sans-serif;color:#475569">' +
+            '<p>Redirecting to Google…</p>' +
+            '<script>window.location.replace(' + JSON.stringify(authUrl) + ');<\/script>' +
+            '</body></html>',
+        );
+        popup.document.close();
+      } catch {
+        popup.close();
+        window.location.href = authUrl;
+      }
     } else if (authUrl) {
       window.location.href = authUrl;
     }
