@@ -115,6 +115,7 @@ class MemoryQuery implements SupabaseLikeQuery {
   private filters: Array<{ type: "eq" | "is"; column: string; value: unknown }> = [];
   private orderBy: { column: string; ascending: boolean } | null = null;
   private bounds: { from: number; to: number } | null = null;
+  private single = false;
 
   constructor(private readonly client: MemoryClient) {}
 
@@ -141,6 +142,10 @@ class MemoryQuery implements SupabaseLikeQuery {
   }
   is(column: string, value: unknown): SupabaseLikeQuery {
     this.filters.push({ type: "is", column, value });
+    return this;
+  }
+  maybeSingle(): SupabaseLikeQuery {
+    this.single = true;
     return this;
   }
 
@@ -171,6 +176,13 @@ class MemoryQuery implements SupabaseLikeQuery {
         return { data: null, error: { message: "db error" } };
       }
       for (const r of matched) Object.assign(r, this.updateValues);
+      if (this.single) {
+        // `maybeSingle` returns one row or null — never an array.
+        return {
+          data: matched.length > 0 ? { id: matched[0].id } : null,
+          error: null,
+        };
+      }
       return { data: matched.map((r) => ({ id: r.id })), error: null };
     }
 
@@ -212,7 +224,7 @@ class MemoryClient implements SupabaseLikeClient {
 // Records every builder call so the generated query can be asserted literally.
 class RecordingQuery implements SupabaseLikeQuery {
   calls: Array<[method: string, ...args: unknown[]]> = [];
-  result: QueryResult = { data: [{ id: "acct-1" }], error: null };
+  result: QueryResult = { data: { id: "acct-1" }, error: null };
 
   select(columns?: string): SupabaseLikeQuery {
     this.calls.push(["select", columns]);
@@ -236,6 +248,10 @@ class RecordingQuery implements SupabaseLikeQuery {
   }
   is(column: string, value: unknown): SupabaseLikeQuery {
     this.calls.push(["is", column, value]);
+    return this;
+  }
+  maybeSingle(): SupabaseLikeQuery {
+    this.calls.push(["maybeSingle"]);
     return this;
   }
 
@@ -601,7 +617,8 @@ Deno.test("adapter query: guards id plus BOTH original token values", async () =
   // Both token columns are compared to the values read from the DB.
   assert(has("eq", "encrypted_access_token", "AT-a"));
   assert(has("eq", "encrypted_refresh_token", "RT-a"));
-  assert(has("select", "id")); // affected-row verification
+  assert(has("select", "id")); // updated-row verification
+  assert(has("maybeSingle")); // exactly one row, or none
 });
 
 Deno.test("adapter query: a null original is guarded with is(), never eq()", async () => {
@@ -630,24 +647,25 @@ Deno.test("adapter query: a null original is guarded with is(), never eq()", asy
   );
 });
 
-Deno.test("adapter query: affected count comes from the returned rows; errors surface", async () => {
+Deno.test("adapter query: maybeSingle drives affected; a null row is a conflict, not a success", async () => {
   const q = new RecordingQuery();
   const store = createSupabaseTokenStore({ from: () => q });
-
-  q.result = { data: [], error: null };
-  assertEquals(
-    (await store.updateIfUnchanged("a", {
-      encrypted_access_token: "x",
-      encrypted_refresh_token: null,
-    }, {})).affected,
-    0,
-  );
-
-  q.result = { data: null, error: { message: "boom" } };
-  const failed = await store.updateIfUnchanged("a", {
+  const original = {
     encrypted_access_token: "x",
     encrypted_refresh_token: null,
-  }, {});
+  };
+
+  // maybeSingle returns an object when the guarded row still matched.
+  q.result = { data: { id: "a" }, error: null };
+  assertEquals((await store.updateIfUnchanged("a", original, {})).affected, 1);
+
+  // ...and null when no row matched (a concurrent change): zero affected.
+  q.result = { data: null, error: null };
+  assertEquals((await store.updateIfUnchanged("a", original, {})).affected, 0);
+
+  // Database errors surface separately from conflicts.
+  q.result = { data: null, error: { message: "boom" } };
+  const failed = await store.updateIfUnchanged("a", original, {});
   assertEquals(failed.affected, 0);
   assertEquals(failed.error?.message, "boom");
 });

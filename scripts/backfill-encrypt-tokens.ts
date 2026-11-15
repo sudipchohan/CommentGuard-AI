@@ -242,6 +242,7 @@ export interface SupabaseLikeQuery
   update(values: Record<string, unknown>): SupabaseLikeQuery;
   eq(column: string, value: unknown): SupabaseLikeQuery;
   is(column: string, value: unknown): SupabaseLikeQuery;
+  maybeSingle(): SupabaseLikeQuery;
 }
 
 export interface SupabaseLikeClient {
@@ -267,16 +268,20 @@ export function createSupabaseTokenStore(client: SupabaseLikeClient): TokenStore
         .update(patch)
         .eq("id", id);
       // Guard every original token value. A null is matched with `is`, a value
-      // with `eq`, so a row changed since the read affects zero rows.
+      // with `eq`, so the update only lands when BOTH original values still
+      // match; a row changed since the read affects zero rows.
       for (const column of TOKEN_COLUMNS) {
         const value = original[column];
         query = value === null
           ? query.is(column, null)
           : query.eq(column, value);
       }
-      const { data, error } = await query.select("id");
+      // `maybeSingle` returns the updated id, or null when no row matched a
+      // concurrent change. Zero rows therefore stays a conflict, never a
+      // silent overwrite or a phantom success.
+      const { data, error } = await query.select("id").maybeSingle();
       return {
-        affected: Array.isArray(data) ? data.length : 0,
+        affected: data ? 1 : 0,
         error: error ?? null,
       };
     },
