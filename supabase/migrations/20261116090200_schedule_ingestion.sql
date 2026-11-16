@@ -54,7 +54,9 @@ legacy-keys project the service_role key.
 - The trigger function is SECURITY DEFINER and EXECUTE is revoked from
   public/anon/authenticated — only the cron job (owned by a privileged role)
   can call it.
-- If the Vault secret is absent, the function no-ops (nothing is sent).
+- If any of the three required Vault values (youtube_sync_url,
+  supabase_secret_key, youtube_sync_internal_secret) is absent or empty, the
+  function logs a notice and no-ops (nothing is sent).
 
 ## Verification
     select * from cron.job where jobname = 'commentguard-ingest';
@@ -90,8 +92,21 @@ BEGIN
    WHERE name = 'youtube_sync_internal_secret'
    LIMIT 1;
 
+  -- All three Vault values are required. If any is missing or empty, skip
+  -- without issuing an HTTP request so a half-configured project never sends a
+  -- request with an empty credential.
   IF v_url IS NULL OR v_url = '' THEN
-    RAISE NOTICE 'ingestion: vault secret youtube_sync_url is not configured; skipping';
+    RAISE NOTICE 'ingestion: vault secret youtube_sync_url is missing or empty; skipping';
+    RETURN;
+  END IF;
+
+  IF v_apikey IS NULL OR v_apikey = '' THEN
+    RAISE NOTICE 'ingestion: vault secret supabase_secret_key is missing or empty; skipping';
+    RETURN;
+  END IF;
+
+  IF v_secret IS NULL OR v_secret = '' THEN
+    RAISE NOTICE 'ingestion: vault secret youtube_sync_internal_secret is missing or empty; skipping';
     RETURN;
   END IF;
 
@@ -99,8 +114,8 @@ BEGIN
     url := v_url,
     headers := jsonb_build_object(
       'Content-Type', 'application/json',
-      'apikey', COALESCE(v_apikey, ''),
-      'x-ingest-secret', COALESCE(v_secret, '')
+      'apikey', v_apikey,
+      'x-ingest-secret', v_secret
     ),
     body := jsonb_build_object('action', 'sync_all', 'trigger', 'scheduled'),
     timeout_milliseconds := 5000
