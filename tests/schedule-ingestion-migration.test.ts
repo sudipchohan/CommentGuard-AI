@@ -46,20 +46,93 @@ Deno.test("migration: reads all three required Vault secrets", () => {
   }
 });
 
+// The exact fail-closed guard header for a Vault variable.
+function guardHeaderFor(variable: string): string {
+  return `IF ${variable} IS NULL OR ${variable} = '' THEN`;
+}
+
+// Locate the exact fail-closed guard for `variable` and return the COMPLETE
+// guard block — from its `IF` header through the matching `END IF`. IF blocks
+// are balanced with a depth counter so the matching `END IF` is the one that
+// closes THIS guard: a missing guard yields index -1 (asserted below) and a
+// sibling secret's guard or an unrelated `END IF` can never be substituted.
+function extractGuardBlock(
+  sql: string,
+  variable: string,
+): { block: string; start: number; end: number } {
+  const guardHeader = guardHeaderFor(variable);
+  const start = sql.indexOf(guardHeader);
+  assert(start !== -1, `missing null/empty guard for ${variable}`);
+
+  // Tokenise `END IF` before `IF` so an `END IF` is not mis-read as a new `IF`.
+  const token = /\b(END\s+IF|IF)\b/g;
+  token.lastIndex = start + guardHeader.length;
+  let depth = 1;
+  let end = -1;
+  let m: RegExpExecArray | null;
+  while ((m = token.exec(sql)) !== null) {
+    if (m[1].startsWith("END")) {
+      depth -= 1;
+      if (depth === 0) {
+        end = m.index + m[0].length;
+        break;
+      }
+    } else {
+      depth += 1;
+    }
+  }
+  assert(end !== -1, `missing matching END IF for ${variable}`);
+  return { block: sql.slice(start, end), start, end };
+}
+
 Deno.test("migration: missing or empty URL / API key / internal secret each skip before the request", () => {
+  const siblingGuards = REQUIRED_VAULT_SECRETS.map((s) => s.variable);
+
   for (const { name, variable } of REQUIRED_VAULT_SECRETS) {
-    // A fail-closed guard: NULL or empty → RAISE NOTICE → RETURN.
-    const guard = new RegExp(
-      `IF ${variable} IS NULL OR ${variable} = '' THEN` +
-        `[\\s\\S]*?RAISE NOTICE[\\s\\S]*?RETURN;` +
-        `[\\s\\S]*?END IF;`,
-    );
-    const match = SQL.match(guard);
-    assert(match, `missing null/empty guard for ${variable} (${name})`);
+    const { block, start, end } = extractGuardBlock(SQL, variable);
+
+    // (1-4) The COMPLETE guard block must end before the outbound HTTP call.
+    assert(start >= 0 && end > start, `bad guard block bounds for ${variable} (${name})`);
     assert(
-      (match!.index ?? Infinity) < HTTP_POST_INDEX,
-      `guard for ${variable} must run before net.http_post`,
+      end < HTTP_POST_INDEX,
+      `complete guard block for ${variable} must end before net.http_post`,
     );
+
+    // (5) Both fail-closed statements live INSIDE this specific guard block.
+    assert(
+      block.includes("RAISE NOTICE"),
+      `guard for ${variable} must RAISE NOTICE inside its block`,
+    );
+    assert(
+      block.includes("RETURN;"),
+      `guard for ${variable} must RETURN; inside its block`,
+    );
+
+    // The block tests this variable's own NULL/empty condition and is a single,
+    // well-formed IF ... END IF (no swallowed siblings).
+    assert(
+      block.includes(guardHeaderFor(variable)),
+      `guard block for ${variable} must test its own NULL/empty condition`,
+    );
+    assertEquals(
+      (block.replace(/\bEND\s+IF\b/g, "").match(/\bIF\b/g) ?? []).length,
+      1,
+      `guard block for ${variable} must contain exactly one IF`,
+    );
+    assertEquals(
+      (block.match(/\bEND\s+IF\b/g) ?? []).length,
+      1,
+      `guard block for ${variable} must contain exactly one END IF`,
+    );
+
+    // (6) A block must never absorb a sibling secret's guard.
+    for (const other of siblingGuards) {
+      if (other === variable) continue;
+      assert(
+        !block.includes(guardHeaderFor(other)),
+        `guard block for ${variable} must not include the guard for ${other}`,
+      );
+    }
   }
 });
 
