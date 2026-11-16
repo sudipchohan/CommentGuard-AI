@@ -202,9 +202,20 @@ export const youtubeAdapter: PlatformAdapter = {
     );
 
     const items = Array.isArray(page.items) ? page.items : [];
-    const comments = items.map((item) => toIngestedComment(item)).filter(
-      (c): c is IngestedComment => c !== null,
-    );
+
+    // Each thread carries its top-level comment plus any replies that YouTube
+    // returns inline (same response, same 1-unit charge) — no comments.list
+    // call is made. Dedupe by platform comment id so a repeated id within one
+    // page can never be sent twice in a single upsert payload.
+    const byId = new Map<string, IngestedComment>();
+    for (const item of items) {
+      const top = toIngestedComment(item);
+      if (top) byId.set(top.platformCommentId, top);
+      for (const reply of extractReplies(item)) {
+        if (!byId.has(reply.platformCommentId)) byId.set(reply.platformCommentId, reply);
+      }
+    }
+    const comments = [...byId.values()];
 
     const nextPageToken = (page.nextPageToken as string | undefined) ?? null;
     return {

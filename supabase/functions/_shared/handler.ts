@@ -1,9 +1,9 @@
 // HTTP layer for the `youtube-sync` Edge Function.
 //
 // Two callers are supported:
-//   1. The pg_cron/pg_net scheduler  → `Authorization: Bearer <INGEST_INTERNAL_SECRET>`
-//      (read from Vault by the DB, never exposed to clients). Allowed to run
-//      the full sweep (`sync_all`).
+//   1. The pg_cron/pg_net scheduler  → `apikey: <Supabase secret API key>` plus
+//      `x-ingest-secret: <INGEST_INTERNAL_SECRET>` (both read from Vault by the
+//      DB, never exposed to clients). Allowed to run the full sweep (`sync_all`).
 //   2. A signed-in user              → Supabase JWT. Allowed to sync ONLY their
 //      own workspace's account, and to read their own status/quota.
 //
@@ -18,13 +18,14 @@ import { encryptToken } from "./token-crypto.ts";
 import {
   ADVERTISED_BETA_LIMITS,
   loadBatchConfig,
+  loadExpectedApiKeys,
   loadInternalSecret,
   loadQuotaConfig,
 } from "./config.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const ALLOWED_METHODS = "GET, POST, OPTIONS";
-const ALLOWED_HEADERS = "Content-Type, Authorization, X-Client-Info, Apikey";
+const ALLOWED_HEADERS = "Content-Type, Authorization, X-Client-Info, Apikey, X-Ingest-Secret";
 
 const ALLOWED_ORIGINS: string[] = (Deno.env.get("APP_ORIGINS") ?? "")
   .split(",")
@@ -120,6 +121,9 @@ export interface HandlerDependencies {
   getAdminClient: () => AdminClient;
   createIngestDeps: (admin: AdminClient) => IngestDeps;
   internalSecret: () => string;
+  // Server-side Supabase secret API keys the scheduled request's `apikey`
+  // header is validated against (never the internal secret).
+  expectedApiKeys: () => string[];
 }
 
 function defaultIngestDeps(admin: AdminClient): IngestDeps {
@@ -153,16 +157,39 @@ const defaultDependencies: HandlerDependencies = {
   getAdminClient: () => createServiceClient(),
   createIngestDeps: defaultIngestDeps,
   internalSecret: loadInternalSecret,
+  expectedApiKeys: loadExpectedApiKeys,
 };
 
+// Scheduled/internal authentication. The pg_cron→pg_net request must present:
+//   1. `apikey: <Supabase secret API key>`   — validated against the project's
+//      server-side secret keys (mirrors @supabase/server `auth: 'secret'`).
+//   2. `x-ingest-secret: <INGEST_INTERNAL_SECRET>` — a SEPARATE, internal-only
+//      credential, compared in constant time.
+// Both are required and each is validated independently; a missing/incorrect
+// value of either rejects the request. The internal secret is never accepted in
+// the `apikey` header (and vice versa). Fail-closed: with no configured secret,
+// `internal` can never be granted.
 export async function authenticate(
   req: Request,
   deps: HandlerDependencies,
 ): Promise<AuthResult> {
+  const ingestSecret = req.headers.get("x-ingest-secret");
+  const apiKey = req.headers.get("apikey");
+  const secret = deps.internalSecret();
+  const apiKeys = deps.expectedApiKeys();
+
+  if (
+    ingestSecret &&
+    secret &&
+    safeEqual(ingestSecret, secret) &&
+    apiKey &&
+    apiKeys.some((expected) => safeEqual(apiKey, expected))
+  ) {
+    return { kind: "internal" };
+  }
+
   const token = bearerToken(req);
   if (!token) return { kind: "anonymous" };
-  const secret = deps.internalSecret();
-  if (secret && safeEqual(token, secret)) return { kind: "internal" };
   const { userId } = await deps.getUser(req);
   if (userId) return { kind: "user", userId };
   return { kind: "anonymous" };

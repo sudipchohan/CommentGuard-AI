@@ -79,6 +79,58 @@ export function loadInternalSecret(): string {
   return Deno.env.get("INGEST_INTERNAL_SECRET") ?? "";
 }
 
+// ── Supabase API-key validation ────────────────────────────────
+// The scheduled pg_net request authenticates with the project's Supabase
+// *secret* API key in the `apikey` header (stored in Vault as
+// `supabase_secret_key`). We validate it against the server-side key material
+// Supabase injects into the runtime — mirroring the `apikey`→secret-key check
+// that `@supabase/server` performs in its `auth: 'secret'` mode:
+//   - new keys : SUPABASE_SECRET_KEYS = {"default":"sb_secret_...", ...}
+//   - fallback : SUPABASE_SECRET_KEY  = "sb_secret_..."
+//   - legacy   : SUPABASE_SERVICE_ROLE_KEY
+// Only these secrets form the expected set; the publishable/anon key and
+// INGEST_INTERNAL_SECRET are deliberately NOT accepted here.
+function parseSecretKeys(raw: string | undefined): string[] {
+  if (!raw || raw.trim() === "") return [];
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const entries = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object"
+        ? Object.values(parsed as Record<string, unknown>)
+        : [];
+      return entries
+        .map((entry) => {
+          if (typeof entry === "string") return entry;
+          if (entry && typeof entry === "object") {
+            const record = entry as Record<string, unknown>;
+            const value = record.key ?? record.secret ?? record.value;
+            return typeof value === "string" ? value : undefined;
+          }
+          return undefined;
+        })
+        .filter((value): value is string => typeof value === "string" && value.length > 0);
+    } catch {
+      return [];
+    }
+  }
+  return trimmed.split(",").map((value) => value.trim()).filter((value) => value.length > 0);
+}
+
+export function parseSecretKeysForTest(raw: string | undefined): string[] {
+  return parseSecretKeys(raw);
+}
+
+export function loadExpectedApiKeys(): string[] {
+  return [
+    ...parseSecretKeys(Deno.env.get("SUPABASE_SECRET_KEYS")),
+    Deno.env.get("SUPABASE_SECRET_KEY") ?? "",
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
+  ].filter((value) => value.trim().length > 0);
+}
+
 // ── Advertised (user-facing) beta limits ───────────────────────
 // These are the numbers the product is allowed to communicate. They are
 // deliberately below the hard backend caps above. Decision 4 requires that we
