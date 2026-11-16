@@ -1,10 +1,27 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import {
+  encryptToken,
+  encryptTokenOrNull,
+  tryDecryptToken,
+} from "./crypto.ts";
 
-const corsHeaders: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
-};
+const ALLOWED_METHODS = "GET, POST, OPTIONS";
+const ALLOWED_HEADERS = "Content-Type, Authorization, X-Client-Info, Apikey";
+
+// Explicit, allowlist-driven CORS headers. The wildcard origin is gone: the
+// request Origin is echoed back only when it resolves to a trusted application
+// origin (see resolveAllowedOrigin). Requests without an Origin header (Google's
+// browser redirect, server-to-server callers) are not CORS-scoped and receive no
+// Access-Control-Allow-Origin.
+function corsHeadersFor(allowedOrigin: string | null): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Access-Control-Allow-Methods": ALLOWED_METHODS,
+    "Access-Control-Allow-Headers": ALLOWED_HEADERS,
+    Vary: "Origin",
+  };
+  if (allowedOrigin) headers["Access-Control-Allow-Origin"] = allowedOrigin;
+  return headers;
+}
 
 const GOOGLE_CLIENT_ID = Deno.env.get("GOOGLE_CLIENT_ID") ?? "";
 const GOOGLE_CLIENT_SECRET = Deno.env.get("GOOGLE_CLIENT_SECRET") ?? "";
@@ -17,11 +34,93 @@ const YOUTUBE_SCOPES = [
   "https://www.googleapis.com/auth/youtube.force-ssl",
 ];
 
-function json(body: unknown, status = 200) {
+// Explicit allowlist of application origins permitted as OAuth redirect targets.
+// Every production origin MUST be listed in the APP_ORIGINS secret
+// (comma-separated). Localhost/loopback origins are never trusted implicitly —
+// they are only honoured through an explicit local-development opt-in that is
+// ignored whenever the function runs against a hosted (production) project.
+const ALLOWED_ORIGINS: string[] = (Deno.env.get("APP_ORIGINS") ?? "")
+  .split(",")
+  .map((value) => value.trim())
+  .filter((value) => value.length > 0);
+
+// Local-development opt-in. Defaults to disabled (unset/false). Must never be
+// enabled in production secrets.
+const LOCAL_DEV_ORIGINS_ENABLED =
+  (Deno.env.get("ALLOW_LOCAL_DEV_ORIGINS") ?? "").trim().toLowerCase() === "true";
+
+function isLoopbackHost(hostname: string): boolean {
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "::1" ||
+    hostname === "[::1]"
+  );
+}
+
+// A hosted Supabase project never uses a loopback SUPABASE_URL, so any non-loopback
+// (or unparseable) value is treated as production and fails closed.
+function isProductionRuntime(): boolean {
+  try {
+    return !isLoopbackHost(new URL(SUPABASE_URL).hostname);
+  } catch {
+    return true;
+  }
+}
+
+function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(origin);
+    return protocol === "http:" && isLoopbackHost(hostname);
+  } catch {
+    return false;
+  }
+}
+
+function localDevOriginsAllowed(): boolean {
+  // The opt-in must be explicit AND we must not be running in production.
+  return LOCAL_DEV_ORIGINS_ENABLED && !isProductionRuntime();
+}
+
+// Resolve a validated application origin. Returns null when the value is
+// missing, malformed, `null`, unlisted or otherwise untrusted. Loopback origins
+// are accepted only when local-development access is explicitly enabled outside
+// production.
+export function resolveAllowedOrigin(raw: string | null): string | null {
+  if (!raw) return null;
+  let origin: string;
+  try {
+    origin = new URL(raw).origin;
+  } catch {
+    return null;
+  }
+  if (origin === "null") return null;
+  if (ALLOWED_ORIGINS.includes(origin)) return origin;
+  if (localDevOriginsAllowed() && isLoopbackOrigin(origin)) return origin;
+  return null;
+}
+
+function json(
+  body: unknown,
+  status = 200,
+  cors: Record<string, string> = {},
+) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" },
+    headers: { ...cors, "Content-Type": "application/json" },
   });
+}
+
+// Rendered when the callback cannot resolve a trusted application origin. We
+// deliberately do not redirect anywhere in that case (no open redirects).
+function htmlError() {
+  return new Response(
+    '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Connection error</title></head>' +
+      '<body style="font-family:system-ui,sans-serif;padding:2rem;color:#475569">' +
+      "<p>This connection request could not be verified. Please start over from the app.</p>" +
+      "</body></html>",
+    { status: 400, headers: { "Content-Type": "text/html; charset=utf-8" } },
+  );
 }
 
 function getAuthClient(req: Request) {
@@ -39,7 +138,9 @@ function getAdminClient() {
   });
 }
 
-async function getUser(req: Request) {
+// Verifies the caller's Supabase JWT server-side. Returns a null user when the
+// Authorization header is missing, invalid or expired. Exported for tests.
+export async function getUser(req: Request) {
   const client = getAuthClient(req);
   if (!client) return { user: null, client: null };
   const { data, error } = await client.auth.getUser();
@@ -57,8 +158,48 @@ async function getWorkspaceId(adminClient: ReturnType<typeof getAdminClient>, us
   return data.id as string;
 }
 
-async function generateState(adminClient: ReturnType<typeof getAdminClient>, userId: string) {
-  const state = crypto.randomUUID() + crypto.randomUUID();
+// ── State token encoding ────────────────────────────────────────
+// The single-use state token carries the validated application origin so the
+// callback knows where to send the browser back without trusting the Referer
+// header or arbitrary query parameters. Format: <base64url(origin)>.<nonce>.
+const STATE_SEPARATOR = ".";
+
+function base64UrlEncode(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlDecode(value: string): string | null {
+  try {
+    const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export function buildState(origin: string): string {
+  return `${base64UrlEncode(origin)}${STATE_SEPARATOR}${crypto.randomUUID()}${crypto.randomUUID()}`;
+}
+
+export function originFromState(state: string | null): string | null {
+  if (!state) return null;
+  const separatorIndex = state.indexOf(STATE_SEPARATOR);
+  if (separatorIndex <= 0) return null;
+  return base64UrlDecode(state.slice(0, separatorIndex));
+}
+
+async function generateState(
+  adminClient: ReturnType<typeof getAdminClient>,
+  userId: string,
+  origin: string,
+) {
+  const state = buildState(origin);
   await adminClient.from("oauth_states").insert({
     state,
     user_id: userId,
@@ -144,9 +285,192 @@ async function revokeToken(token: string) {
   }
 }
 
-Deno.serve(async (req: Request) => {
+// ── OAuth callback handling ─────────────────────────────────────
+// The application origin is recovered exclusively from the single-use state
+// token and re-validated against the allowlist. Referer headers and arbitrary
+// query parameters are never trusted as redirect targets. Exported so the
+// security behaviour can be exercised by tests without starting the server.
+export async function handleOAuthCallback(
+  admin: ReturnType<typeof getAdminClient>,
+  { code, state, error }: { code: string | null; state: string | null; error: string | null },
+): Promise<Response> {
+  const appOrigin = resolveAllowedOrigin(originFromState(state));
+
+  const redirectToAccounts = (oauthError: string) => {
+    if (!appOrigin) return htmlError();
+    const target = new URL("/accounts", appOrigin);
+    target.searchParams.set("oauth_error", oauthError);
+    return Response.redirect(target.toString(), 302);
+  };
+
+  // The single-use state gate runs BEFORE any redirect — including Google's
+  // error and access-denied callbacks, which must not bypass state validation.
+  if (!state) return redirectToAccounts("invalid_state");
+  if (!appOrigin) return redirectToAccounts("invalid_state");
+
+  const { data: stateRow } = await admin
+    .from("oauth_states")
+    .select("user_id")
+    .eq("state", state)
+    .maybeSingle();
+
+  if (!stateRow) return redirectToAccounts("invalid_state");
+
+  const consumed = await consumeState(admin, state, stateRow.user_id);
+  if (!consumed) return redirectToAccounts("expired_state");
+
+  // Only after the state has been validated and consumed do we act on Google's
+  // response (its error, or the authorization code).
+  if (error) {
+    return redirectToAccounts(error === "access_denied" ? "denied" : "error");
+  }
+  if (!code) return redirectToAccounts("invalid_callback");
+
+  const redirectUri = `${EDGE_FUNCTION_URL}?action=callback`;
+  const tokens = await exchangeCodeForTokens(code, redirectUri);
+  if (!tokens || !tokens.access_token) {
+    return redirectToAccounts("token_exchange_failed");
+  }
+
+  const channel = await getYouTubeChannel(tokens.access_token);
+  if (!channel) {
+    return redirectToAccounts("no_channel");
+  }
+
+  const userId = stateRow.user_id;
+  const workspaceId = await getWorkspaceId(admin, userId);
+  if (!workspaceId) {
+    return redirectToAccounts("no_workspace");
+  }
+
+  // Upsert connected_account (prevent duplicates via unique constraint)
+  const { data: existing } = await admin
+    .from("connected_accounts")
+    .select("id")
+    .eq("workspace_id", workspaceId)
+    .eq("platform", "YouTube")
+    .maybeSingle();
+
+  const now = new Date().toISOString();
+  const expiresAt = tokens.expires_in
+    ? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
+    : null;
+
+  // Encrypt before persistence. encryptToken throws when the key is missing or
+  // invalid, so the request fails closed and plaintext is never written.
+  const encryptedAccessToken = await encryptToken(tokens.access_token);
+  const encryptedRefreshToken = await encryptTokenOrNull(
+    tokens.refresh_token ?? null,
+  );
+
+  if (existing) {
+    await admin
+      .from("connected_accounts")
+      .update({
+        status: "connected",
+        channel_handle: channel.title,
+        channel_id: channel.id,
+        follower_count: channel.subscriberCount,
+        encrypted_access_token: encryptedAccessToken,
+        encrypted_refresh_token: encryptedRefreshToken,
+        token_expires_at: expiresAt,
+        scopes: YOUTUBE_SCOPES,
+        last_synced_at: now,
+        connected_at: now,
+        disconnected_at: null,
+      })
+      .eq("id", existing.id);
+
+    // Update cached channel data
+    await admin
+      .from("youtube_channels")
+      .upsert(
+        {
+          connected_account_id: existing.id,
+          workspace_id: workspaceId,
+          youtube_channel_id: channel.id,
+          title: channel.title,
+          description: channel.description,
+          thumbnail_url: channel.thumbnailUrl,
+          subscriber_count: channel.subscriberCount,
+          video_count: channel.videoCount,
+          view_count: channel.viewCount,
+          cached_at: now,
+        },
+        { onConflict: "workspace_id,youtube_channel_id" },
+      );
+  } else {
+    const { data: newAccount } = await admin
+      .from("connected_accounts")
+      .insert({
+        workspace_id: workspaceId,
+        user_id: userId,
+        platform: "YouTube",
+        status: "connected",
+        channel_handle: channel.title,
+        channel_id: channel.id,
+        follower_count: channel.subscriberCount,
+        encrypted_access_token: encryptedAccessToken,
+        encrypted_refresh_token: encryptedRefreshToken,
+        token_expires_at: expiresAt,
+        scopes: YOUTUBE_SCOPES,
+        last_synced_at: now,
+        connected_at: now,
+      })
+      .select()
+      .single();
+
+    if (newAccount) {
+      await admin.from("youtube_channels").insert({
+        connected_account_id: newAccount.id,
+        workspace_id: workspaceId,
+        youtube_channel_id: channel.id,
+        title: channel.title,
+        description: channel.description,
+        thumbnail_url: channel.thumbnailUrl,
+        subscriber_count: channel.subscriberCount,
+        video_count: channel.videoCount,
+        view_count: channel.viewCount,
+      });
+    }
+  }
+
+  const target = new URL("/accounts", appOrigin);
+  target.searchParams.set("oauth_success", "youtube");
+  return Response.redirect(target.toString(), 302);
+}
+
+// Injected for tests; production uses the real Supabase-backed implementations.
+// The gateway JWT check is disabled for this function (see supabase/config.toml)
+// so application-level authentication is enforced here via `getUser`.
+export type HandlerDependencies = {
+  getUser: (req: Request) => Promise<{ user: { id: string } | null }>;
+  getAdminClient: () => ReturnType<typeof getAdminClient>;
+};
+
+const defaultHandlerDependencies: HandlerDependencies = {
+  getUser: async (req) => {
+    const { user } = await getUser(req);
+    return { user: user ? { id: user.id } : null };
+  },
+  getAdminClient,
+};
+
+export const handleRequest = async (
+  req: Request,
+  deps: HandlerDependencies = defaultHandlerDependencies,
+): Promise<Response> => {
+  const rawOrigin = req.headers.get("Origin");
+  const requestOrigin = resolveAllowedOrigin(rawOrigin);
+  const cors = corsHeadersFor(requestOrigin);
+
   if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
+    return new Response(null, { status: 200, headers: cors });
+  }
+
+  // Reject browser requests arriving from an origin outside the allowlist.
+  if (rawOrigin && !requestOrigin) {
+    return json({ error: "Origin not allowed." }, 403, corsHeadersFor(null));
   }
 
   const url = new URL(req.url);
@@ -154,19 +478,26 @@ Deno.serve(async (req: Request) => {
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
   const error = url.searchParams.get("error");
-  const redirectOrigin = url.searchParams.get("origin");
 
   try {
     // ── Step 1: Generate OAuth URL ──────────────────────────────
     if (action === "auth" && req.method === "GET") {
       if (!GOOGLE_CLIENT_ID) {
-        return json({ error: "Google OAuth credentials are not configured." }, 500);
+        return json({ error: "Google OAuth credentials are not configured." }, 500, cors);
       }
-      const { user } = await getUser(req);
-      if (!user) return json({ error: "Unauthorized." }, 401);
+      const { user } = await deps.getUser(req);
+      if (!user) return json({ error: "Unauthorized." }, 401, cors);
 
-      const admin = getAdminClient();
-      const stateToken = await generateState(admin, user.id);
+      // The application origin is supplied by the client and validated against
+      // the allowlist. It is bound into the single-use state token so the
+      // callback can recover it without trusting Referer or arbitrary params.
+      const appOrigin =
+        resolveAllowedOrigin(url.searchParams.get("origin")) ??
+        resolveAllowedOrigin(req.headers.get("Origin"));
+      if (!appOrigin) return json({ error: "Origin not allowed." }, 400, cors);
+
+      const admin = deps.getAdminClient();
+      const stateToken = await generateState(admin, user.id, appOrigin);
       const redirectUri = `${EDGE_FUNCTION_URL}?action=callback`;
 
       const params = new URLSearchParams({
@@ -179,169 +510,22 @@ Deno.serve(async (req: Request) => {
         prompt: "consent",
       });
 
-      return json({ authUrl: `https://accounts.google.com/o/oauth2/v2/auth?${params}` });
+      return json({ authUrl: `https://accounts.google.com/o/oauth2/v2/auth?${params}` }, 200, cors);
     }
 
     // ── Step 2: OAuth Callback (redirect from Google) ──────────
     if (action === "callback") {
-      const appOrigin = redirectOrigin ||
-        url.searchParams.get("redirect_origin") ||
-        new URL(req.headers.get("referer") ?? "http://localhost:5173").origin;
-
-      if (error) {
-        const target = new URL("/accounts", appOrigin);
-        target.searchParams.set("oauth_error", error === "access_denied" ? "denied" : "error");
-        return Response.redirect(target.toString(), 302);
-      }
-
-      if (!code || !state) {
-        const target = new URL("/accounts", appOrigin);
-        target.searchParams.set("oauth_error", "invalid_callback");
-        return Response.redirect(target.toString(), 302);
-      }
-
-      // Identify the user from the state token
-      const admin = getAdminClient();
-      const { data: stateRow } = await admin
-        .from("oauth_states")
-        .select("user_id")
-        .eq("state", state)
-        .maybeSingle();
-
-      if (!stateRow) {
-        const target = new URL("/accounts", appOrigin);
-        target.searchParams.set("oauth_error", "invalid_state");
-        return Response.redirect(target.toString(), 302);
-      }
-
-      const consumed = await consumeState(admin, state, stateRow.user_id);
-      if (!consumed) {
-        const target = new URL("/accounts", appOrigin);
-        target.searchParams.set("oauth_error", "expired_state");
-        return Response.redirect(target.toString(), 302);
-      }
-
-      const redirectUri = `${EDGE_FUNCTION_URL}?action=callback`;
-      const tokens = await exchangeCodeForTokens(code, redirectUri);
-      if (!tokens || !tokens.access_token) {
-        const target = new URL("/accounts", appOrigin);
-        target.searchParams.set("oauth_error", "token_exchange_failed");
-        return Response.redirect(target.toString(), 302);
-      }
-
-      const channel = await getYouTubeChannel(tokens.access_token);
-      if (!channel) {
-        const target = new URL("/accounts", appOrigin);
-        target.searchParams.set("oauth_error", "no_channel");
-        return Response.redirect(target.toString(), 302);
-      }
-
-      const userId = stateRow.user_id;
-      const workspaceId = await getWorkspaceId(admin, userId);
-      if (!workspaceId) {
-        const target = new URL("/accounts", appOrigin);
-        target.searchParams.set("oauth_error", "no_workspace");
-        return Response.redirect(target.toString(), 302);
-      }
-
-      // Upsert connected_account (prevent duplicates via unique constraint)
-      const { data: existing } = await admin
-        .from("connected_accounts")
-        .select("id")
-        .eq("workspace_id", workspaceId)
-        .eq("platform", "YouTube")
-        .maybeSingle();
-
-      const now = new Date().toISOString();
-      const expiresAt = tokens.expires_in
-        ? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
-        : null;
-
-      if (existing) {
-        await admin
-          .from("connected_accounts")
-          .update({
-            status: "connected",
-            channel_handle: channel.title,
-            channel_id: channel.id,
-            follower_count: channel.subscriberCount,
-            encrypted_access_token: tokens.access_token,
-            encrypted_refresh_token: tokens.refresh_token ?? null,
-            token_expires_at: expiresAt,
-            scopes: YOUTUBE_SCOPES,
-            last_synced_at: now,
-            connected_at: now,
-            disconnected_at: null,
-          })
-          .eq("id", existing.id);
-
-        // Update cached channel data
-        await admin
-          .from("youtube_channels")
-          .upsert(
-            {
-              connected_account_id: existing.id,
-              workspace_id: workspaceId,
-              youtube_channel_id: channel.id,
-              title: channel.title,
-              description: channel.description,
-              thumbnail_url: channel.thumbnailUrl,
-              subscriber_count: channel.subscriberCount,
-              video_count: channel.videoCount,
-              view_count: channel.viewCount,
-              cached_at: now,
-            },
-            { onConflict: "workspace_id,youtube_channel_id" },
-          );
-      } else {
-        const { data: newAccount } = await admin
-          .from("connected_accounts")
-          .insert({
-            workspace_id: workspaceId,
-            user_id: userId,
-            platform: "YouTube",
-            status: "connected",
-            channel_handle: channel.title,
-            channel_id: channel.id,
-            follower_count: channel.subscriberCount,
-            encrypted_access_token: tokens.access_token,
-            encrypted_refresh_token: tokens.refresh_token ?? null,
-            token_expires_at: expiresAt,
-            scopes: YOUTUBE_SCOPES,
-            last_synced_at: now,
-            connected_at: now,
-          })
-          .select()
-          .single();
-
-        if (newAccount) {
-          await admin.from("youtube_channels").insert({
-            connected_account_id: newAccount.id,
-            workspace_id: workspaceId,
-            youtube_channel_id: channel.id,
-            title: channel.title,
-            description: channel.description,
-            thumbnail_url: channel.thumbnailUrl,
-            subscriber_count: channel.subscriberCount,
-            video_count: channel.videoCount,
-            view_count: channel.viewCount,
-          });
-        }
-      }
-
-      const target = new URL("/accounts", appOrigin);
-      target.searchParams.set("oauth_success", "youtube");
-      return Response.redirect(target.toString(), 302);
+      return await handleOAuthCallback(deps.getAdminClient(), { code, state, error });
     }
 
     // ── Step 3: Disconnect YouTube ─────────────────────────────
     if (action === "disconnect" && req.method === "POST") {
-      const { user } = await getUser(req);
-      if (!user) return json({ error: "Unauthorized." }, 401);
+      const { user } = await deps.getUser(req);
+      if (!user) return json({ error: "Unauthorized." }, 401, cors);
 
-      const admin = getAdminClient();
+      const admin = deps.getAdminClient();
       const workspaceId = await getWorkspaceId(admin, user.id);
-      if (!workspaceId) return json({ error: "Workspace not found." }, 404);
+      if (!workspaceId) return json({ error: "Workspace not found." }, 404, cors);
 
       const { data: account } = await admin
         .from("connected_accounts")
@@ -351,15 +535,15 @@ Deno.serve(async (req: Request) => {
         .eq("status", "connected")
         .maybeSingle();
 
-      if (!account) return json({ error: "No connected YouTube account." }, 404);
+      if (!account) return json({ error: "No connected YouTube account." }, 404, cors);
 
-      // Revoke tokens at Google (best-effort)
-      if (account.encrypted_access_token) {
-        await revokeToken(account.encrypted_access_token);
-      }
-      if (account.encrypted_refresh_token) {
-        await revokeToken(account.encrypted_refresh_token);
-      }
+      // Decrypt (verifying the GCM authentication tag) before sending the token
+      // to Google. Legacy plaintext passes through unchanged; an unreadable
+      // value is skipped rather than sent to Google as ciphertext.
+      const accessToken = await tryDecryptToken(account.encrypted_access_token);
+      if (accessToken) await revokeToken(accessToken);
+      const refreshToken = await tryDecryptToken(account.encrypted_refresh_token);
+      if (refreshToken) await revokeToken(refreshToken);
 
       // Clear tokens and mark as disconnected
       await admin
@@ -385,12 +569,16 @@ Deno.serve(async (req: Request) => {
         .delete()
         .eq("connected_account_id", account.id);
 
-      return json({ success: true });
+      return json({ success: true }, 200, cors);
     }
 
-    return json({ error: "Unknown action." }, 400);
+    return json({ error: "Unknown action." }, 400, cors);
   } catch (err) {
     console.error("youtube-oauth error:", err);
-    return json({ error: "An unexpected error occurred." }, 500);
+    return json({ error: "An unexpected error occurred." }, 500, cors);
   }
-});
+};
+
+if (import.meta.main) {
+  Deno.serve((req) => handleRequest(req));
+}

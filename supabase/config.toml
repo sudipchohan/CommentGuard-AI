@@ -1,2 +1,10 @@
 [functions.youtube-oauth]
-verify_jwt = true
+verify_jwt = false
+
+# JWT verification is disabled at the gateway so the pg_cron/pg_net scheduler
+# (which authenticates with the internal bearer secret, not a Supabase JWT) can
+# invoke the sweep. Application-level authentication is enforced in the function
+# itself: the internal secret for sync_all, a verified user JWT for sync/status.
+[functions.youtube-sync]
+verify_jwt = false
+
