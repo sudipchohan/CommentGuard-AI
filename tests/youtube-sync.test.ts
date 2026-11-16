@@ -26,6 +26,7 @@ import {
   parseIsoDuration,
   toIngestedComment,
   extractReplies,
+  youtubeAdapter,
 } from "../supabase/functions/_shared/youtube.ts";
 
 // ── In-memory Store ────────────────────────────────────────────
@@ -338,6 +339,115 @@ Deno.test("extractReplies links replies to their parent comment", () => {
   assertEquals(replies.length, 1);
   assertEquals(replies[0].parentPlatformCommentId, "top-1");
   assertEquals(replies[0].platformCommentId, "r1");
+});
+
+Deno.test("youtubeAdapter ingests embedded replies without a comments.list call", async () => {
+  const original = globalThis.fetch;
+  const called: string[] = [];
+  globalThis.fetch = ((input: string | URL) => {
+    const url = String(input);
+    called.push(url);
+    if (url.includes("/commentThreads")) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                snippet: {
+                  totalReplyCount: 1,
+                  topLevelComment: {
+                    id: "top-1",
+                    snippet: { authorDisplayName: "Dana", textDisplay: "great video", likeCount: 3 },
+                  },
+                },
+                // Replies arrive inline in the SAME response (no comments.list).
+                replies: {
+                  comments: [
+                    { id: "reply-1", snippet: { authorDisplayName: "Sam", textDisplay: "agreed" } },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+    }
+    return Promise.resolve(new Response("{}", { status: 200 }));
+  }) as typeof fetch;
+
+  try {
+    const charged: string[] = [];
+    const ctx = {
+      account: { connectedAccountId: "acc-1", workspaceId: "ws-1", platformAccountId: "UC123" },
+      accessToken: "tok",
+      limit: 10,
+      pageSize: 5,
+      charge: (endpoint: string) => {
+        charged.push(endpoint);
+      },
+    };
+    const page = await youtubeAdapter.fetchComments(ctx, { platformVideoId: "v1" }, { cursor: null });
+
+    // Both the top-level comment and its embedded reply are returned.
+    assertEquals(page.items.map((c) => c.platformCommentId).sort(), ["reply-1", "top-1"]);
+    const reply = page.items.find((c) => c.platformCommentId === "reply-1");
+    assertEquals(reply?.parentPlatformCommentId, "top-1");
+    // Exactly one API call (commentThreads.list) — no comments.list, no extra units.
+    assertEquals(charged, ["commentThreads.list"]);
+    assertEquals(called.length, 1);
+    assert(called.every((u) => !u.includes("/comments")));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("youtubeAdapter dedupes reply ids repeated within one commentThreads page", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = ((input: string | URL) => {
+    if (String(input).includes("/commentThreads")) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            items: [
+              {
+                snippet: {
+                  totalReplyCount: 2,
+                  topLevelComment: { id: "top-1", snippet: { textDisplay: "hi" } },
+                },
+                replies: {
+                  comments: [
+                    { id: "reply-1", snippet: { textDisplay: "once" } },
+                    { id: "reply-1", snippet: { textDisplay: "again" } },
+                    // A reply whose id collides with the top-level comment.
+                    { id: "top-1", snippet: { textDisplay: "dup" } },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+    }
+    return Promise.resolve(new Response("{}", { status: 200 }));
+  }) as typeof fetch;
+
+  try {
+    const ctx = {
+      account: { connectedAccountId: "acc-1", workspaceId: "ws-1", platformAccountId: "UC123" },
+      accessToken: "tok",
+      limit: 10,
+      pageSize: 5,
+      charge: () => {},
+    };
+    const page = await youtubeAdapter.fetchComments(ctx, { platformVideoId: "v1" }, { cursor: null });
+
+    // Unique by platform comment id: top-1 + reply-1 only.
+    assertEquals(page.items.map((c) => c.platformCommentId).sort(), ["reply-1", "top-1"]);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 Deno.test("youtubeAdapter never uses the expensive search.list endpoint", async () => {
