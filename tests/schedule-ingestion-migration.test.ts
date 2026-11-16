@@ -51,120 +51,77 @@ function guardHeaderFor(variable: string): string {
   return `IF ${variable} IS NULL OR ${variable} = '' THEN`;
 }
 
-type GuardBlock = {
-  block: string;
-  start: number;
-  headerEnd: number;
-  endIfStart: number;
-  endIfEnd: number;
-  end: number;
-};
-
-// Pure, non-throwing locator for the COMPLETE guard block of `variable`: from
-// its exact `IF ... THEN` header through the matching, terminating `END IF;`
-// (semicolon included). Returns null when either the guard header or its
-// matching `END IF` is absent.
-//
-// `IF` / `END IF` are balanced with a depth counter (tokenising `END IF` before
-// `IF` so an `END IF` is never mis-read as a new `IF`). The matching `END IF` is
-// only accepted when it returns the depth to zero, so a missing guard yields
-// null and a missing `END IF` runs off the end of the routine to null — it can
-// never borrow a sibling secret's guard or a later, unrelated `END IF`.
-function findGuardBlock(sql: string, variable: string): GuardBlock | null {
-  const guardHeader = guardHeaderFor(variable);
-  const start = sql.indexOf(guardHeader);
-  if (start === -1) return null;
-
-  const headerEnd = start + guardHeader.length;
-  const token = /\b(END\s+IF|IF)\b/g;
-  token.lastIndex = headerEnd;
-  let depth = 1;
-  let endIfStart = -1;
-  let endIfEnd = -1;
-  let m: RegExpExecArray | null;
-  while ((m = token.exec(sql)) !== null) {
-    if (m[1].startsWith("END")) {
-      depth -= 1;
-      if (depth === 0) {
-        endIfStart = m.index;
-        endIfEnd = m.index + m[0].length;
-        break;
-      }
-    } else {
-      depth += 1;
-    }
-  }
-  if (endIfEnd === -1) return null;
-
-  // Include the terminating semicolon so the block ends at the full `END IF;`.
-  const semi = sql.indexOf(";", endIfEnd);
-  const end = semi === -1 ? endIfEnd : semi + 1;
-  return {
-    block: sql.slice(start, end),
-    start,
-    headerEnd,
-    endIfStart,
-    endIfEnd,
-    end,
-  };
+// Escape a literal string for safe interpolation into a RegExp.
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// Strict wrapper used by the test bodies: fails if the complete block is absent.
-function guardBlockFor(sql: string, variable: string): GuardBlock {
-  const found = findGuardBlock(sql, variable);
-  assert(found, `no complete guard block (IF ... END IF;) for ${variable}`);
-  return found;
+// A regex that matches the COMPLETE fail-closed guard for `variable`: from its
+// exact `IF ... THEN` header through the matching, terminating `END IF;`. The
+// body is tempered so it can never cross a sibling secret's guard header nor the
+// outbound HTTP call, so a missing guard (or a missing `END IF`) produces no
+// match rather than borrowing a later guard or an unrelated `END IF`.
+function guardRegexFor(variable: string): RegExp {
+  const header = escapeRegExp(guardHeaderFor(variable));
+  const forbidden = [
+    ...REQUIRED_VAULT_SECRETS
+      .filter((secret) => secret.variable !== variable)
+      .map((secret) => escapeRegExp(guardHeaderFor(secret.variable))),
+    escapeRegExp("PERFORM net.http_post"),
+  ];
+  const body = `(?:(?!${forbidden.join("|")})[\\s\\S])*?`;
+  return new RegExp(`${header}${body}\\bEND\\s+IF\\b\\s*;`);
 }
 
 Deno.test("migration: missing or empty URL / API key / internal secret each skip before the request", () => {
   for (const { name, variable } of REQUIRED_VAULT_SECRETS) {
-    const { block, start, end } = guardBlockFor(SQL, variable);
+    const match = SQL.match(guardRegexFor(variable));
+    assert(match, `no complete guard block (IF ... END IF;) for ${variable} (${name})`);
 
-    // (1-3) The COMPLETE guard block — from the IF header through the matching,
-    // terminating `END IF;` — must finish before the single outbound HTTP call.
-    assert(start >= 0 && end > start, `bad guard block bounds for ${variable} (${name})`);
+    // Verify the END of the COMPLETE matched guard — not just match.index —
+    // finishes before the single outbound HTTP call.
+    const guardEnd = (match.index ?? Infinity) + match[0].length;
     assert(
-      block.trimEnd().endsWith("END IF;"),
-      `guard block for ${variable} must finish at the complete 'END IF;'`,
-    );
-    assert(
-      end < HTTP_POST_INDEX,
-      `complete guard block for ${variable} must finish before net.http_post`,
+      guardEnd < HTTP_POST_INDEX,
+      `complete guard for ${variable} must finish before net.http_post`,
     );
 
-    // (4) Both fail-closed statements live INSIDE this specific guard block.
+    // The complete match itself must contain both fail-closed statements and the
+    // terminating `END IF;`.
     assert(
-      block.includes("RAISE NOTICE"),
-      `guard for ${variable} must RAISE NOTICE inside its block`,
+      match[0].includes("RAISE NOTICE"),
+      `complete guard for ${variable} must contain RAISE NOTICE`,
     );
     assert(
-      block.includes("RETURN;"),
-      `guard for ${variable} must RETURN; inside its block`,
+      match[0].includes("RETURN;"),
+      `complete guard for ${variable} must contain RETURN;`,
+    );
+    assert(
+      match[0].includes("END IF;"),
+      `complete guard for ${variable} must contain END IF;`,
     );
 
-    // The block tests this variable's own NULL/empty condition and is a single,
-    // well-formed IF ... END IF (no swallowed siblings).
+    // The match is a single, well-formed IF ... END IF that tests its own
+    // NULL/empty condition and never absorbs a sibling's guard.
     assert(
-      block.includes(guardHeaderFor(variable)),
-      `guard block for ${variable} must test its own NULL/empty condition`,
+      match[0].includes(guardHeaderFor(variable)),
+      `complete guard for ${variable} must test its own NULL/empty condition`,
     );
     assertEquals(
-      (block.replace(/\bEND\s+IF\b/g, "").match(/\bIF\b/g) ?? []).length,
+      (match[0].replace(/\bEND\s+IF\b/g, "").match(/\bIF\b/g) ?? []).length,
       1,
-      `guard block for ${variable} must contain exactly one IF`,
+      `complete guard for ${variable} must contain exactly one IF`,
     );
     assertEquals(
-      (block.match(/\bEND\s+IF\b/g) ?? []).length,
+      (match[0].match(/\bEND\s+IF\b/g) ?? []).length,
       1,
-      `guard block for ${variable} must contain exactly one END IF`,
+      `complete guard for ${variable} must contain exactly one END IF`,
     );
-
-    // (5) A block must never absorb a sibling secret's guard.
     for (const other of REQUIRED_VAULT_SECRETS) {
       if (other.variable === variable) continue;
       assert(
-        !block.includes(guardHeaderFor(other.variable)),
-        `guard block for ${variable} must not include the guard for ${other.variable}`,
+        !match[0].includes(guardHeaderFor(other.variable)),
+        `complete guard for ${variable} must not include the guard for ${other.variable}`,
       );
     }
   }
@@ -175,22 +132,26 @@ Deno.test("migration: missing or empty URL / API key / internal secret each skip
 // `END IF`.
 Deno.test("migration: a missing guard or missing END IF cannot match a sibling guard", () => {
   for (const { variable } of REQUIRED_VAULT_SECRETS) {
-    // Remove this guard's own `IF` header: no block may be located for it.
+    const regex = guardRegexFor(variable);
+
+    // Remove this guard's own `IF` header: the regex must not match at all.
     const withoutGuard = SQL.replace(guardHeaderFor(variable), "-- guard removed");
     assert(withoutGuard !== SQL, `negative control must alter the ${variable} guard`);
     assertEquals(
-      findGuardBlock(withoutGuard, variable),
+      withoutGuard.match(regex),
       null,
       `removing the ${variable} guard must not match a later guard`,
     );
 
-    // Remove only this guard's matching `END IF`: the depth counter must run off
-    // the routine to null rather than reuse the next guard's `END IF`.
-    const found = guardBlockFor(SQL, variable);
-    const withoutEndIf = SQL.slice(0, found.endIfStart) + SQL.slice(found.endIfEnd);
-    assert(withoutEndIf !== SQL, `negative control must alter the ${variable} END IF`);
+    // Remove only this guard's matching `END IF;`: the tempered body cannot
+    // reach a sibling guard's `END IF`, so the regex must not match at all.
+    const match = SQL.match(regex);
+    assert(match, `expected a complete guard block for ${variable}`);
+    const endIfAt = SQL.indexOf("END IF;", match.index);
+    assert(endIfAt !== -1, `expected an END IF; terminating the ${variable} guard`);
+    const withoutEndIf = SQL.slice(0, endIfAt) + SQL.slice(endIfAt + "END IF;".length);
     assertEquals(
-      findGuardBlock(withoutEndIf, variable),
+      withoutEndIf.match(regex),
       null,
       `removing the ${variable} END IF must not match a later END IF`,
     );
