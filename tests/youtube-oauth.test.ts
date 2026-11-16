@@ -335,23 +335,30 @@ const handlerDeps = (m: { getUser: (r: Request) => Promise<unknown> }, admin: un
   getAdminClient: () => admin,
 });
 
-// ── 0. Gateway config: JWT disabled only for this function ─────
-Deno.test("config: verify_jwt is disabled only for youtube-oauth", async () => {
+// ── 0. Gateway config: JWT disabled only for authorized functions ─────
+// Two functions are allowed to disable the gateway JWT check and enforce
+// authentication themselves: youtube-oauth (OAuth redirect flow) and
+// youtube-sync (sync_all uses an internal secret from pg_cron/pg_net;
+// sync/status verify a user JWT inside the function). No other function may
+// disable JWT verification.
+const JWT_OPT_OUT_FUNCTIONS = ["youtube-oauth", "youtube-sync"];
+Deno.test("config: verify_jwt is disabled only for authorized functions", async () => {
   const cfg = await Deno.readTextFile(
     new URL("../supabase/config.toml", import.meta.url),
   );
-  const section = cfg.match(/\[functions\.youtube-oauth\]([\s\S]*?)(?:\n\[|$)/);
-  assert(section, "youtube-oauth function config section must exist");
+  let outsideSections = cfg;
+  for (const fn of JWT_OPT_OUT_FUNCTIONS) {
+    const re = new RegExp(`\\[functions\\.${fn}\\]([\\s\\S]*?)(?=\\n\\[|$)`);
+    const section = cfg.match(re);
+    assert(section, `${fn} function config section must exist`);
+    assert(
+      /verify_jwt\s*=\s*false/.test(section![1]),
+      `${fn} must set verify_jwt = false`,
+    );
+    outsideSections = outsideSections.replace(re, "");
+  }
   assert(
-    /verify_jwt\s*=\s*false/.test(section![1]),
-    "youtube-oauth must set verify_jwt = false",
-  );
-  const outsideSection = cfg.replace(
-    /\[functions\.youtube-oauth\]([\s\S]*?)(?:\n\[|$)/,
-    "",
-  );
-  assert(
-    !/verify_jwt\s*=\s*false/.test(outsideSection),
+    !/verify_jwt\s*=\s*false/.test(outsideSections),
     "JWT verification must not be disabled globally",
   );
 });

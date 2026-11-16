@@ -1,0 +1,205 @@
+// Behavioural tests for the youtube-sync HTTP/auth layer.
+//
+// Run with:
+//   deno test --allow-env --allow-read --allow-net tests/youtube-sync-handler.test.ts
+import { assert, assertEquals } from "jsr:@std/assert@1";
+
+import type { AdminClient } from "../supabase/functions/_shared/db.ts";
+import type { Store } from "../supabase/functions/_shared/db.ts";
+
+const HANDLER_URL = new URL(
+  "../supabase/functions/_shared/handler.ts",
+  import.meta.url,
+).href;
+
+const INTERNAL_SECRET = "internal-secret-value";
+
+// Loads a fresh handler module (cache-busted) with the given environment so the
+// module-level APP_ORIGINS / SUPABASE_URL reads are re-evaluated.
+async function loadHandler(
+  tag: string,
+  env: Record<string, string | undefined>,
+) {
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) Deno.env.delete(key);
+    else Deno.env.set(key, value);
+  }
+  return await import(
+    `${HANDLER_URL}?scenario=${tag}`
+  ) as typeof import("../supabase/functions/_shared/handler.ts");
+}
+
+// Minimal fake admin client supporting the exact chains the handler uses.
+type Row = Record<string, unknown>;
+function fakeAdmin(tables: Record<string, Row[]>): AdminClient {
+  const from = (table: string) => {
+    const filters: Array<[string, unknown]> = [];
+    const rows = () =>
+      (tables[table] ?? []).filter((r) => filters.every(([c, v]) => r[c] === v));
+    const builder = {
+      select: () => builder,
+      eq: (c: string, v: unknown) => {
+        filters.push([c, v]);
+        return builder;
+      },
+      limit: () => builder,
+      maybeSingle: async () => ({ data: rows()[0] ?? null, error: null }),
+      then: (resolve: (v: unknown) => unknown) =>
+        Promise.resolve({ data: rows(), error: null }).then(resolve),
+    };
+    return builder;
+  };
+  return { from } as unknown as AdminClient;
+}
+
+// Store stub — the handler tests exercise routing/auth, not ingestion logic.
+const storeStub = {
+  listSyncableAccounts: async () => [],
+} as unknown as Store;
+
+function handlerDeps(
+  opts: {
+    userId?: string | null;
+    tables?: Record<string, Row[]>;
+  } = {},
+): import("../supabase/functions/_shared/handler.ts").HandlerDependencies {
+  const deps = {
+    getUser: async () => ({ userId: opts.userId ?? null }),
+    getAdminClient: () => fakeAdmin(opts.tables ?? {}),
+    createIngestDeps: () => ({
+      store: storeStub,
+      quota: { dailyUnits: 10_000, reserveUnits: 2_000, maxUnitsPerRun: 1_000 },
+      batch: {
+        maxAccountsPerRun: 3,
+        maxVideosPerAccount: 10,
+        maxCommentsPerVideo: 50,
+        maxCommentsPerAccount: 200,
+        pageSize: 25,
+      },
+      adapters: {},
+      resolveAccessToken: async () => ({ accessToken: "t", patch: null }),
+      log: () => {},
+    }),
+    internalSecret: () => INTERNAL_SECRET,
+  };
+  return deps as unknown as import("../supabase/functions/_shared/handler.ts").HandlerDependencies;
+}
+
+function req(
+  action: string,
+  opts: { method?: string; auth?: string; origin?: string } = {},
+): Request {
+  const headers: Record<string, string> = {};
+  if (opts.auth) headers["Authorization"] = opts.auth;
+  if (opts.origin) headers["Origin"] = opts.origin;
+  return new Request(`https://example.com/functions/v1/youtube-sync?action=${action}`, {
+    method: opts.method ?? "POST",
+    headers,
+  });
+}
+
+Deno.test("sync_all: rejects anonymous callers", async () => {
+  const mod = await loadHandler("anon", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(req("sync_all"), handlerDeps());
+  assertEquals(res.status, 401);
+});
+
+Deno.test("sync_all: rejects a wrong internal secret", async () => {
+  const mod = await loadHandler("wrong", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(
+    req("sync_all", { auth: "Bearer not-the-secret" }),
+    handlerDeps(),
+  );
+  assertEquals(res.status, 401);
+});
+
+Deno.test("sync_all: accepts the internal secret (scheduled path)", async () => {
+  const mod = await loadHandler("internal", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(
+    req("sync_all", { auth: `Bearer ${INTERNAL_SECRET}` }),
+    handlerDeps(),
+  );
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals(body.ok, true);
+  assert(Array.isArray(body.results));
+});
+
+Deno.test("sync: a signed-in user without a connected account gets 404", async () => {
+  const mod = await loadHandler("sync-noaccount", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(
+    req("sync", { auth: "Bearer user-jwt" }),
+    handlerDeps({
+      userId: "user-1",
+      tables: { workspace_members: [{ workspace_id: "ws-1", user_id: "user-1" }] },
+    }),
+  );
+  assertEquals(res.status, 404);
+});
+
+Deno.test("status: anonymous is rejected", async () => {
+  const mod = await loadHandler("status-anon", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(
+    req("status", { method: "GET" }),
+    handlerDeps(),
+  );
+  assertEquals(res.status, 401);
+});
+
+Deno.test("status: returns quota accounting for the caller's workspace", async () => {
+  const mod = await loadHandler("status-ok", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(
+    req("status", { method: "GET", auth: "Bearer user-jwt" }),
+    handlerDeps({
+      userId: "user-1",
+      tables: {
+        workspace_members: [{ workspace_id: "ws-1", user_id: "user-1" }],
+        ingestion_status: [
+          { workspace_id: "ws-1", connected_account_id: "acc-1", status: "succeeded" },
+        ],
+        api_usage: [
+          { workspace_id: "ws-1", usage_date: new Date().toISOString().slice(0, 10), endpoint: "videos.list", units: 30 },
+        ],
+      },
+    }),
+  );
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals(body.quota.unitsUsedToday, 30);
+  assertEquals(body.quota.dailyLimit, 10_000);
+  assertEquals(body.quota.remaining, 10_000 - 2_000 - 30);
+  assertEquals(body.runs.length, 1);
+  // Honest, non-unlimited advertised limits (decision 4).
+  assertEquals(body.limits.connectedAccounts, 1);
+});
+
+Deno.test("browser requests from a disallowed origin are rejected with 403", async () => {
+  const mod = await loadHandler("origin", {
+    SUPABASE_URL: "https://x.supabase.co",
+    APP_ORIGINS: "https://app.commentguard.ai",
+  });
+  const res = await mod.handleRequest(
+    req("status", { method: "GET", origin: "https://evil.example.com" }),
+    handlerDeps(),
+  );
+  assertEquals(res.status, 403);
+});
+
+Deno.test("resolveAllowedOrigin echoes only allowlisted origins", async () => {
+  const mod = await loadHandler("origin2", {
+    SUPABASE_URL: "https://x.supabase.co",
+    APP_ORIGINS: "https://app.commentguard.ai, https://staging.commentguard.ai",
+  });
+  assertEquals(mod.resolveAllowedOrigin("https://app.commentguard.ai"), "https://app.commentguard.ai");
+  assertEquals(mod.resolveAllowedOrigin("https://evil.example.com"), null);
+  assertEquals(mod.resolveAllowedOrigin("null"), null);
+  assertEquals(mod.resolveAllowedOrigin(null), null);
+});
+
+Deno.test("authenticate: internal secret comparison is length-safe", async () => {
+  const mod = await loadHandler("cmptiming", { SUPABASE_URL: "https://x.supabase.co" });
+  const deps = handlerDeps();
+  assertEquals((await mod.authenticate(req("sync_all", { auth: `Bearer ${INTERNAL_SECRET}` }), deps)).kind, "internal");
+  assertEquals((await mod.authenticate(req("sync_all", { auth: "Bearer short" }), deps)).kind, "anonymous");
+  assertEquals((await mod.authenticate(req("sync_all"), deps)).kind, "anonymous");
+});

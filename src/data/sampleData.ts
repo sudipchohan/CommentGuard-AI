@@ -298,18 +298,23 @@ export const SENTIMENT_BREAKDOWN = [
   { label: 'Negative', value: 10.1, color: 'bg-red-500' },
 ];
 
+// Advertised plans. Quotas here are the HONEST beta limits and are kept in sync
+// with `ADVERTISED_BETA_LIMITS` in the youtube-sync function config. Nothing is
+// advertised as "unlimited", and paid tiers are clearly marked as planned — we
+// do not sell capacity we cannot yet serve (no billing is enabled).
 export const PRICING_PLANS = [
   {
     name: 'Starter',
     price: '$0',
     period: '/mo',
-    description: 'Perfect for solo creators getting started',
+    description: 'Free during the CommentGuard AI beta',
     features: [
       '1 connected account',
-      'Up to 500 comments / month',
-      'Basic sentiment analysis',
+      'Up to 10 videos synced per sync',
+      'Up to 200 comments analyzed per day',
+      'Automatic sync every 30 minutes',
+      'Rule-based spam & toxicity detection (beta)',
       'Manual moderation tools',
-      'Email support',
     ],
     highlighted: false,
     cta: 'Get Started Free',
@@ -318,33 +323,31 @@ export const PRICING_PLANS = [
     name: 'Pro',
     price: '$29',
     period: '/mo',
-    description: 'For growing creators managing multiple platforms',
+    description: 'Planned tier — not available yet',
     features: [
-      '5 connected accounts',
-      'Up to 10,000 comments / month',
-      'Advanced AI analysis',
-      'Automated moderation rules',
-      'Real-time spam detection',
-      'Priority support',
+      'Everything in Starter',
+      'Additional connected accounts (planned)',
+      'Higher daily comment volume (planned)',
+      'Genuine AI analysis model (planned)',
+      'Automated moderation rules (planned)',
     ],
     highlighted: true,
-    cta: 'Start 14-Day Trial',
+    cta: 'Join the Waitlist',
   },
   {
     name: 'Business',
     price: '$99',
     period: '/mo',
-    description: 'For brands and agencies at scale',
+    description: 'Planned tier — for teams and agencies',
     features: [
-      'Unlimited connected accounts',
-      'Unlimited comments',
-      'Custom AI models',
-      'Team collaboration',
-      'API access',
-      'Dedicated account manager',
+      'Everything in Pro',
+      'Team collaboration (planned)',
+      'API access (planned)',
+      'Custom moderation policies (planned)',
+      'Dedicated support (planned)',
     ],
     highlighted: false,
-    cta: 'Contact Sales',
+    cta: 'Join the Waitlist',
   },
 ];
 
