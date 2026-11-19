@@ -71,6 +71,17 @@ export function loadBatchConfig(): BatchConfig {
   };
 }
 
+// ── Run-lock recovery ──────────────────────────────────────────
+// An ingestion run still `running` after this long cannot belong to a live
+// Edge Function invocation (the platform wall-clock limit is minutes, not half
+// an hour), so it is treated as crashed and reclaimed as `timeout`. Runs newer
+// than this are never touched.
+export const STALE_RUN_AFTER_MS = 30 * 60 * 1000;
+
+// ── Scheduler fairness ─────────────────────────────────────────
+// Max connected accounts considered per sweep when ranking by last attempt.
+export const SCHEDULER_CANDIDATE_LIMIT = 1000;
+
 // ── Auth ───────────────────────────────────────────────────────
 // Shared secret used by the pg_cron/pg_net scheduler (read from Vault) to call
 // this function server-to-server. It is never exposed to clients. When unset,

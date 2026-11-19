@@ -5,6 +5,7 @@
 // implementation, backed by the service-role client (the only role allowed to
 // write the ingestion tables — see the RLS migration).
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import { SCHEDULER_CANDIDATE_LIMIT } from "./config.ts";
 
 // Service-role client factory. Typing the client via this concrete function's
 // return type (rather than `ReturnType<typeof createClient>`) preserves usable
@@ -110,6 +111,13 @@ export interface Store {
     trigger: string;
   }): Promise<{ id: string | null; acquired: boolean }>;
   finishRun(runId: string, patch: RunPatch): Promise<void>;
+  // Marks a crashed run (still `running`, started before `startedBefore`) as
+  // `timeout`, releasing the overlap lock. Compare-and-set: only a row that is
+  // still running AND older than the cutoff is touched; active runs never are.
+  // Returns the reclaimed run id, or null when nothing was stale.
+  reclaimStaleRun(accountId: string, startedBefore: string): Promise<string | null>;
+  // Records a successful sync on the account (connected_accounts.last_synced_at).
+  markAccountSynced(accountId: string, syncedAt: string): Promise<void>;
   log(
     runId: string | null,
     level: "debug" | "info" | "warn" | "error",
@@ -168,29 +176,81 @@ function commentRow(c: CommentUpsert) {
   };
 }
 
-export function createSupabaseStore(admin: AdminClient): Store {
+// Fair scheduling order. Accounts with no recorded ingestion attempt go first
+// (keeping their incoming order), then accounts whose latest attempt is oldest.
+// Because every attempt — success, failure, timeout or skip — writes an
+// `ingestion_runs` row, an account that was just tried moves to the back of the
+// queue, so a sweep can never pick the same accounts forever.
+export function orderAccountsForScheduling(
+  accounts: AccountRow[],
+  lastAttemptByAccount: Map<string, string>,
+  limit: number,
+): AccountRow[] {
+  const ranked = accounts.map((account, index) => {
+    const raw = lastAttemptByAccount.get(account.id);
+    const parsed = raw ? Date.parse(raw) : Number.NaN;
+    return { account, index, attemptedAt: Number.isFinite(parsed) ? parsed : null };
+  });
+  ranked.sort((a, b) => {
+    if (a.attemptedAt === null && b.attemptedAt === null) return a.index - b.index;
+    if (a.attemptedAt === null) return -1;
+    if (b.attemptedAt === null) return 1;
+    if (a.attemptedAt !== b.attemptedAt) return a.attemptedAt - b.attemptedAt;
+    return a.index - b.index;
+  });
+  return ranked.slice(0, Math.max(0, limit)).map((entry) => entry.account);
+}
+
+const ACCOUNT_COLUMNS =
+  "id, workspace_id, user_id, platform, status, channel_id, encrypted_access_token, encrypted_refresh_token, token_expires_at";
+
+// Keeps `.in(...)` filters well under URL length limits.
+const ATTEMPT_LOOKUP_CHUNK = 100;
+
+export function createSupabaseStore(
+  admin: AdminClient,
+  opts: { candidateLimit?: number } = {},
+): Store {
+  const candidateLimit = opts.candidateLimit ?? SCHEDULER_CANDIDATE_LIMIT;
   return {
     async listSyncableAccounts(limit) {
       const { data, error } = await admin
         .from("connected_accounts")
-        .select(
-          "id, workspace_id, user_id, platform, status, channel_id, encrypted_access_token, encrypted_refresh_token, token_expires_at",
-        )
+        .select(ACCOUNT_COLUMNS)
         .eq("platform", "YouTube")
         .eq("status", "connected")
         .not("encrypted_access_token", "is", null)
         .order("last_synced_at", { ascending: true, nullsFirst: true })
-        .limit(limit);
+        .limit(candidateLimit);
       if (error || !data) return [];
-      return data as AccountRow[];
+      const accounts = data as AccountRow[];
+
+      // Latest attempt per account, from the existing `ingestion_status` view
+      // (DISTINCT ON connected_account_id ORDER BY started_at DESC).
+      const lastAttempt = new Map<string, string>();
+      for (let i = 0; i < accounts.length; i += ATTEMPT_LOOKUP_CHUNK) {
+        const ids = accounts.slice(i, i + ATTEMPT_LOOKUP_CHUNK).map((a) => a.id);
+        const { data: runs, error: runsError } = await admin
+          .from("ingestion_status")
+          .select("connected_account_id, started_at")
+          .in("connected_account_id", ids);
+        if (runsError || !runs) {
+          // Fall back to the previous ordering rather than failing the sweep.
+          return accounts.slice(0, limit);
+        }
+        for (const run of runs) {
+          const id = run.connected_account_id as string | null;
+          const startedAt = run.started_at as string | null;
+          if (id && startedAt) lastAttempt.set(id, startedAt);
+        }
+      }
+      return orderAccountsForScheduling(accounts, lastAttempt, limit);
     },
 
     async getAccount(accountId) {
       const { data, error } = await admin
         .from("connected_accounts")
-        .select(
-          "id, workspace_id, user_id, platform, status, channel_id, encrypted_access_token, encrypted_refresh_token, token_expires_at",
-        )
+        .select(ACCOUNT_COLUMNS)
         .eq("id", accountId)
         .maybeSingle();
       if (error || !data) return null;
@@ -251,6 +311,32 @@ export function createSupabaseStore(admin: AdminClient): Store {
         .from("ingestion_runs")
         .update({ ...patch, finished_at: new Date().toISOString() })
         .eq("id", runId);
+    },
+
+    async reclaimStaleRun(accountId, startedBefore) {
+      const { data, error } = await admin
+        .from("ingestion_runs")
+        .update({
+          status: "timeout",
+          finished_at: new Date().toISOString(),
+          error_message: "stale running run reclaimed (no completion recorded)",
+        })
+        .eq("connected_account_id", accountId)
+        .eq("status", "running")
+        .lt("started_at", startedBefore)
+        .select("id");
+      if (error) throw new Error(`could not reclaim stale ingestion run: ${error.message}`);
+      const first = Array.isArray(data) ? data[0] : null;
+      return (first?.id as string | undefined) ?? null;
+    },
+
+    async markAccountSynced(accountId, syncedAt) {
+      const { error } = await admin
+        .from("connected_accounts")
+        .update({ last_synced_at: syncedAt })
+        .eq("id", accountId)
+        .eq("status", "connected");
+      if (error) throw new Error(`could not record account sync time: ${error.message}`);
     },
 
     async log(runId, level, message, context, ids) {
