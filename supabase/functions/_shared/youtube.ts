@@ -12,18 +12,78 @@
 // the single most expensive call and would burn ~1% of the daily quota per use.
 import {
   type AdapterContext,
+  CommentsDisabledError,
   type FetchPage,
   type IngestedComment,
   type IngestedVideo,
   type PlatformAdapter,
+  QuotaExhaustedError,
 } from "./platform.ts";
 
 const API_BASE = "https://www.googleapis.com/youtube/v3";
+
+// Google API error reasons (error.errors[].reason) that mean the project's
+// YouTube Data API quota is spent. Rate-limit reasons are intentionally not
+// included: they are transient and are not a daily quota exhaustion.
+const QUOTA_REASONS = new Set(["quotaExceeded", "dailyLimitExceeded"]);
+const COMMENTS_DISABLED_REASON = "commentsDisabled";
+
+// Non-2xx YouTube response. Carries only the HTTP status and Google's
+// machine-readable reason codes — never the access token or the raw body.
+export class YouTubeApiError extends Error {
+  readonly status: number;
+  readonly reasons: string[];
+  constructor(path: string, status: number, reasons: string[]) {
+    const suffix = reasons.length > 0 ? ` (${reasons.join(",")})` : "";
+    super(`YouTube ${path} failed with status ${status}${suffix}`);
+    this.name = "YouTubeApiError";
+    this.status = status;
+    this.reasons = reasons;
+  }
+}
+
+async function errorReasons(res: Response): Promise<string[]> {
+  try {
+    const body = (await res.json()) as {
+      error?: { errors?: Array<{ reason?: unknown }> };
+    };
+    const errors = Array.isArray(body?.error?.errors) ? body.error.errors : [];
+    return errors
+      .map((entry) => entry?.reason)
+      .filter((reason): reason is string => typeof reason === "string" && /^[A-Za-z]{1,64}$/.test(reason));
+  } catch {
+    return [];
+  }
+}
+
+// Maps a failed response to the most specific error. Order matters: a quota
+// error always wins, and comments-disabled requires BOTH a 403 and the exact
+// documented reason, so auth errors and unrelated 403s stay generic failures.
+export function classifyYouTubeError(
+  path: string,
+  status: number,
+  reasons: string[],
+  context: { platformVideoId?: string } = {},
+): Error {
+  if (status === 403 && reasons.some((reason) => QUOTA_REASONS.has(reason))) {
+    return new QuotaExhaustedError("YouTube API quota exceeded", "platform");
+  }
+  if (
+    status === 403 &&
+    path === "commentThreads" &&
+    context.platformVideoId &&
+    reasons.includes(COMMENTS_DISABLED_REASON)
+  ) {
+    return new CommentsDisabledError(context.platformVideoId);
+  }
+  return new YouTubeApiError(path, status, reasons);
+}
 
 async function youtubeGet(
   path: string,
   params: Record<string, string | null | undefined>,
   accessToken: string,
+  context: { platformVideoId?: string } = {},
 ): Promise<Record<string, unknown>> {
   const url = new URL(`${API_BASE}/${path}`);
   for (const [key, value] of Object.entries(params)) {
@@ -33,8 +93,7 @@ async function youtubeGet(
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) {
-    // Never include the access token; include only the status for diagnosis.
-    throw new Error(`YouTube ${path} failed with status ${res.status}`);
+    throw classifyYouTubeError(path, res.status, await errorReasons(res), context);
   }
   return await res.json();
 }
@@ -199,6 +258,7 @@ export const youtubeAdapter: PlatformAdapter = {
         textFormat: "plainText",
       },
       ctx.accessToken,
+      { platformVideoId: video.platformVideoId },
     );
 
     const items = Array.isArray(page.items) ? page.items : [];

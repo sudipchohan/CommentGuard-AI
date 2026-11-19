@@ -119,6 +119,73 @@ function scheduledReq(action = "sync_all"): Request {
   return req(action, { apikey: API_KEY, ingestSecret: INTERNAL_SECRET });
 }
 
+// The pg_cron → pg_net scheduler form: no query string, JSON body action.
+function bodyReq(
+  body: string,
+  opts: { query?: string; apikey?: string; ingestSecret?: string } = {},
+): Request {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (opts.apikey !== undefined) headers["apikey"] = opts.apikey;
+  if (opts.ingestSecret !== undefined) headers["x-ingest-secret"] = opts.ingestSecret;
+  const qs = opts.query ? `?action=${opts.query}` : "";
+  return new Request(`https://example.com/functions/v1/youtube-sync${qs}`, {
+    method: "POST",
+    headers,
+    body,
+  });
+}
+
+// ── action from JSON body (scheduler form) ─────────────────────
+
+Deno.test("sync_all: accepts the action from a JSON body when authenticated", async () => {
+  const mod = await loadHandler("body-ok", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(
+    bodyReq(JSON.stringify({ action: "sync_all" }), { apikey: API_KEY, ingestSecret: INTERNAL_SECRET }),
+    handlerDeps(),
+  );
+  assertEquals(res.status, 200);
+  assertEquals((await res.json()).ok, true);
+});
+
+Deno.test("sync_all: body action still requires internal authentication", async () => {
+  const mod = await loadHandler("body-anon", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(bodyReq(JSON.stringify({ action: "sync_all" })), handlerDeps());
+  assertEquals(res.status, 401);
+});
+
+Deno.test("action: conflicting query and body actions are rejected", async () => {
+  const mod = await loadHandler("body-conflict", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(
+    bodyReq(JSON.stringify({ action: "sync_all" }), {
+      query: "status",
+      apikey: API_KEY,
+      ingestSecret: INTERNAL_SECRET,
+    }),
+    handlerDeps(),
+  );
+  assertEquals(res.status, 400);
+  assertEquals((await res.json()).error, "Conflicting action.");
+});
+
+Deno.test("action: malformed JSON body falls back to unknown action", async () => {
+  const mod = await loadHandler("body-bad-json", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(
+    bodyReq("{not json", { apikey: API_KEY, ingestSecret: INTERNAL_SECRET }),
+    handlerDeps(),
+  );
+  assertEquals(res.status, 400);
+  assertEquals((await res.json()).error, "Unknown action.");
+});
+
+Deno.test("action: non-string body action is ignored", async () => {
+  const mod = await loadHandler("body-non-string", { SUPABASE_URL: "https://x.supabase.co" });
+  const res = await mod.handleRequest(
+    bodyReq(JSON.stringify({ action: ["sync_all"] }), { apikey: API_KEY, ingestSecret: INTERNAL_SECRET }),
+    handlerDeps(),
+  );
+  assertEquals(res.status, 400);
+});
+
 // ── sync_all: scheduled/internal authentication ────────────────
 
 Deno.test("sync_all: rejects unauthenticated public callers", async () => {

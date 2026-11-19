@@ -72,9 +72,28 @@ export interface PlatformAdapter {
 
 // Quota exhausted sentinel: adapters throw this when the pipeline's charge()
 // budget is spent, so the run stops cleanly (and resumably) instead of erroring.
+//
+// `source` distinguishes our own per-run/daily budget ("budget") from the
+// platform itself reporting its quota is spent ("platform"); the latter affects
+// every account on the same API project, so a sweep stops after it.
+export type QuotaSource = "budget" | "platform";
+
 export class QuotaExhaustedError extends Error {
-  constructor(message = "quota budget exhausted") {
+  readonly source: QuotaSource;
+  constructor(message = "quota budget exhausted", source: QuotaSource = "budget") {
     super(message);
     this.name = "QuotaExhaustedError";
+    this.source = source;
+  }
+}
+
+// Thrown by an adapter when the platform confirms comments are disabled for a
+// single video. The pipeline skips that video only and continues the run.
+export class CommentsDisabledError extends Error {
+  readonly platformVideoId: string;
+  constructor(platformVideoId: string) {
+    super(`comments are disabled for video ${platformVideoId}`);
+    this.name = "CommentsDisabledError";
+    this.platformVideoId = platformVideoId;
   }
 }

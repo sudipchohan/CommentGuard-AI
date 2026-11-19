@@ -209,6 +209,47 @@ async function workspaceIdForUser(
   return data.workspace_id as string;
 }
 
+// Small cap: the only body field read is `action`.
+const MAX_ACTION_BODY_BYTES = 4096;
+
+// The action may come from `?action=` or, for POSTs, a JSON body
+// `{ "action": "..." }` (the pg_cron → pg_net scheduler sends the body form).
+// This only selects the route; every route still enforces its own
+// authentication, so accepting the body form grants no extra access.
+export async function resolveAction(
+  req: Request,
+): Promise<{ action: string } | { error: string }> {
+  const queryAction = new URL(req.url).searchParams.get("action");
+
+  let bodyAction: string | null = null;
+  const contentType = req.headers.get("Content-Type") ?? "";
+  const declaredLength = Number(req.headers.get("Content-Length") ?? "0");
+  if (
+    req.method === "POST" &&
+    req.body &&
+    contentType.toLowerCase().includes("application/json") &&
+    !(declaredLength > MAX_ACTION_BODY_BYTES)
+  ) {
+    try {
+      const text = await req.clone().text();
+      if (text.length > 0 && text.length <= MAX_ACTION_BODY_BYTES) {
+        const parsed = JSON.parse(text) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const value = (parsed as Record<string, unknown>).action;
+          if (typeof value === "string" && value.length > 0) bodyAction = value;
+        }
+      }
+    } catch {
+      // Malformed JSON: ignore the body and fall back to the query string.
+    }
+  }
+
+  if (queryAction && bodyAction && queryAction !== bodyAction) {
+    return { error: "Conflicting action." };
+  }
+  return { action: queryAction ?? bodyAction ?? "" };
+}
+
 export async function handleRequest(
   req: Request,
   deps: HandlerDependencies = defaultDependencies,
@@ -224,8 +265,9 @@ export async function handleRequest(
     return json({ error: "Origin not allowed." }, 403, corsHeadersFor(null));
   }
 
-  const url = new URL(req.url);
-  const action = url.searchParams.get("action") ?? "";
+  const resolved = await resolveAction(req);
+  if ("error" in resolved) return json({ error: resolved.error }, 400, cors);
+  const action = resolved.action;
 
   try {
     const auth = await authenticate(req, deps);

@@ -2,12 +2,15 @@
 //
 // Run with:
 //   deno test --allow-env --allow-read --allow-net tests/youtube-sync.test.ts
-import { assert, assertEquals } from "jsr:@std/assert@1";
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
 
 import {
+  CommentsDisabledError,
   type PlatformAdapter,
+  QuotaExhaustedError,
 } from "../supabase/functions/_shared/platform.ts";
 import {
+  orderAccountsForScheduling,
   type AccountRow,
   type CommentUpsert,
   type Resource,
@@ -27,6 +30,7 @@ import {
   toIngestedComment,
   extractReplies,
   youtubeAdapter,
+  YouTubeApiError,
 } from "../supabase/functions/_shared/youtube.ts";
 
 // ── In-memory Store ────────────────────────────────────────────
@@ -91,6 +95,27 @@ class FakeStore implements Store {
   async addUsage(delta: UsageDelta) {
     this.usage.push(delta);
   }
+  // Stale-run simulation: when set, the blocking run is old enough to reclaim.
+  staleRunId: string | null = null;
+  reclaimCalls: Array<{ accountId: string; startedBefore: string }> = [];
+  async reclaimStaleRun(accountId: string, startedBefore: string) {
+    this.reclaimCalls.push({ accountId, startedBefore });
+    if (!this.staleRunId) return null;
+    const id = this.staleRunId;
+    this.staleRunId = null;
+    this.overlap = false;
+    return id;
+  }
+  markSyncedCalls: Array<{ accountId: string; syncedAt: string }> = [];
+  markSyncedError: Error | null = null;
+  async markAccountSynced(accountId: string, syncedAt: string) {
+    if (this.markSyncedError) throw this.markSyncedError;
+    this.markSyncedCalls.push({ accountId, syncedAt });
+  }
+}
+
+function usageUnits(store: FakeStore): number {
+  return store.usage.reduce((sum, u) => sum + u.units, 0);
 }
 
 function account(overrides: Partial<AccountRow> = {}): AccountRow {
@@ -531,5 +556,290 @@ Deno.test("youtubeAdapter never uses the expensive search.list endpoint", async 
     ]);
   } finally {
     globalThis.fetch = original;
+  }
+});
+
+// ── Stale run recovery ─────────────────────────────────────────
+
+const FIXED_NOW = new Date("2026-11-19T12:00:00Z");
+
+Deno.test("syncAccount: a stale running run is reclaimed and the sync proceeds", async () => {
+  const store = new FakeStore();
+  store.overlap = true;
+  store.staleRunId = "run-crashed";
+  const result = await syncAccount(
+    deps(store, makeAdapter(), { now: () => FIXED_NOW }),
+    account(),
+    "scheduled",
+  );
+
+  assertEquals(result.status, "succeeded");
+  assertEquals(store.reclaimCalls.length, 1);
+  // Only runs started more than 30 minutes ago are eligible.
+  assertEquals(store.reclaimCalls[0].startedBefore, "2026-11-19T11:30:00.000Z");
+  assert(store.logs.some((l) => l.level === "warn" && l.message.includes("stale running ingestion run reclaimed")));
+});
+
+Deno.test("syncAccount: an active (non-stale) run is never reclaimed — duplicate is skipped", async () => {
+  const store = new FakeStore();
+  store.overlap = true; // staleRunId null → the blocking run is recent
+  const result = await syncAccount(deps(store, makeAdapter()), account(), "scheduled");
+
+  assertEquals(result.status, "skipped");
+  assertEquals(result.reason, "overlap");
+  assertEquals(store.reclaimCalls.length, 1);
+  assertEquals(store.videoUpserts.length, 0);
+  assertEquals(store.usage.length, 0);
+});
+
+Deno.test("syncAccount: a failing stale-run check is treated as overlap (fail safe)", async () => {
+  const store = new FakeStore();
+  store.overlap = true;
+  store.reclaimStaleRun = async () => {
+    throw new Error("db down");
+  };
+  const result = await syncAccount(deps(store, makeAdapter()), account(), "scheduled");
+  assertEquals(result.status, "skipped");
+  assertEquals(result.reason, "overlap");
+});
+
+// ── Comments disabled ──────────────────────────────────────────
+
+Deno.test("syncAccount: comments disabled on one video skips only that video", async () => {
+  const store = new FakeStore();
+  const base = makeAdapter({ videos: 2, commentsPerVideo: 2 });
+  const adapter: PlatformAdapter = {
+    ...base,
+    async fetchComments(ctx, video, page) {
+      if (video.platformVideoId === "pv-first-0") {
+        ctx.charge("commentThreads.list");
+        throw new CommentsDisabledError(video.platformVideoId);
+      }
+      return await base.fetchComments(ctx, video, page);
+    },
+  };
+  const result = await syncAccount(deps(store, adapter), account(), "manual");
+
+  assertEquals(result.status, "succeeded");
+  assertEquals(result.commentsDisabledVideos, 1);
+  assertEquals(store.videoUpserts.length, 2);
+  assert(store.commentUpserts.every((c) => c.platformCommentId.startsWith("pv-first-1")));
+  assertEquals(store.commentUpserts.length, 2);
+  assert(store.logs.some((l) => l.level === "info" && l.message.includes("comments disabled")));
+});
+
+Deno.test("syncAccount: other comment API errors still fail the run", async () => {
+  const store = new FakeStore();
+  const adapter: PlatformAdapter = {
+    ...makeAdapter(),
+    async fetchComments(ctx) {
+      ctx.charge("commentThreads.list");
+      throw new YouTubeApiError("commentThreads", 403, ["forbidden"]);
+    },
+  };
+  const result = await syncAccount(deps(store, adapter), account(), "manual");
+  assertEquals(result.status, "failed");
+  assertEquals(store.finished.at(-1)?.patch.status, "failed");
+});
+
+// ── Platform quota exhaustion ──────────────────────────────────
+
+Deno.test("syncAccount: platform quota mid-comments pauses as timeout and keeps progress", async () => {
+  const store = new FakeStore();
+  const base = makeAdapter({ videos: 2 });
+  const adapter: PlatformAdapter = {
+    ...base,
+    async fetchComments(ctx, video, page) {
+      if (video.platformVideoId === "pv-first-1") {
+        ctx.charge("commentThreads.list");
+        throw new QuotaExhaustedError("YouTube API quota exceeded", "platform");
+      }
+      return await base.fetchComments(ctx, video, page);
+    },
+  };
+  const result = await syncAccount(deps(store, adapter), account(), "scheduled");
+
+  assertEquals(result.status, "timeout");
+  assertEquals(result.reason, "platform_quota");
+  assertEquals(store.videoUpserts.length, 2);
+  assertEquals(store.commentUpserts.length, 1); // first video's comment persisted
+  assertEquals(result.commentsUpserted, 1);
+  const patch = store.finished.at(-1)?.patch;
+  assertEquals(patch?.status, "timeout");
+  assertEquals(patch?.units_used, result.unitsUsed);
+  assertEquals(usageUnits(store), result.unitsUsed);
+  assert(store.logs.some((l) => l.level === "warn" && l.message.includes("YouTube API quota exceeded")));
+  assertEquals(store.markSyncedCalls.length, 0);
+});
+
+Deno.test("syncAccount: platform quota during video listing keeps the resume cursor", async () => {
+  const store = new FakeStore();
+  store.cursors.set("acc-1:videos", "PREV");
+  const adapter: PlatformAdapter = {
+    ...makeAdapter(),
+    async fetchVideos(ctx) {
+      ctx.charge("playlistItems.list");
+      throw new QuotaExhaustedError("YouTube API quota exceeded", "platform");
+    },
+  };
+  const result = await syncAccount(deps(store, adapter), account(), "scheduled");
+
+  assertEquals(result.status, "timeout");
+  assertEquals(result.reason, "platform_quota");
+  assertEquals(store.setCursorCalls.find((c) => c.resource === "videos")?.cursor, "PREV");
+  assertEquals(usageUnits(store), 1);
+});
+
+Deno.test("syncAll: stops the sweep once the platform reports quota exceeded", async () => {
+  const store = new FakeStore();
+  store.accounts = [account({ id: "a1" }), account({ id: "a2" }), account({ id: "a3" })];
+  const adapter: PlatformAdapter = {
+    ...makeAdapter(),
+    async fetchVideos() {
+      throw new QuotaExhaustedError("YouTube API quota exceeded", "platform");
+    },
+  };
+  const results = await syncAll(deps(store, adapter), { trigger: "scheduled" });
+  assertEquals(results.length, 1);
+  assertEquals(results[0].reason, "platform_quota");
+});
+
+Deno.test("syncAccount: per-run budget exhaustion still records the units spent", async () => {
+  const store = new FakeStore();
+  const d = deps(store, makeAdapter());
+  d.quota.maxUnitsPerRun = 1;
+  const result = await syncAccount(d, account(), "manual");
+  assertEquals(result.status, "timeout");
+  assertEquals(result.reason, "quota_budget");
+  assertEquals(usageUnits(store), 1);
+});
+
+// ── Usage accounting on failure ────────────────────────────────
+
+Deno.test("syncAccount: units spent before a failure are recorded exactly once", async () => {
+  const store = new FakeStore();
+  const adapter: PlatformAdapter = {
+    ...makeAdapter(),
+    async fetchComments(ctx) {
+      ctx.charge("commentThreads.list");
+      throw new Error("network reset");
+    },
+  };
+  const result = await syncAccount(deps(store, adapter), account(), "manual");
+
+  assertEquals(result.status, "failed");
+  assertEquals(result.unitsUsed, 3);
+  assertEquals(usageUnits(store), 3);
+  assertEquals(store.usage.length, 3); // one row per endpoint, no duplicates
+  assertEquals(store.finished.at(-1)?.patch.units_used, 3);
+});
+
+Deno.test("syncAccount: a failure after usage was flushed does not double count", async () => {
+  const store = new FakeStore();
+  store.markSyncedError = new Error("write failed");
+  const result = await syncAccount(deps(store, makeAdapter()), account(), "manual");
+
+  assertEquals(result.status, "failed");
+  assertEquals(usageUnits(store), 3);
+  assertEquals(store.usage.length, 3);
+});
+
+Deno.test("syncAccount: success records the account's last sync time", async () => {
+  const store = new FakeStore();
+  await syncAccount(deps(store, makeAdapter(), { now: () => FIXED_NOW }), account(), "scheduled");
+  assertEquals(store.markSyncedCalls, [{ accountId: "acc-1", syncedAt: FIXED_NOW.toISOString() }]);
+});
+
+// ── Scheduler fairness ─────────────────────────────────────────
+
+Deno.test("orderAccountsForScheduling: never-attempted first, then oldest attempt", () => {
+  const accounts = ["a1", "a2", "a3", "a4"].map((id) => account({ id }));
+  const attempts = new Map([
+    ["a1", "2026-11-19T03:00:00Z"],
+    ["a2", "2026-11-19T01:00:00Z"],
+    ["a4", "2026-11-19T02:00:00Z"],
+  ]);
+  const picked = orderAccountsForScheduling(accounts, attempts, 3).map((a) => a.id);
+  assertEquals(picked, ["a3", "a2", "a4"]);
+});
+
+Deno.test("orderAccountsForScheduling: repeated sweeps rotate through every account", () => {
+  const accounts = ["a1", "a2", "a3", "a4", "a5"].map((id) => account({ id }));
+  const attempts = new Map<string, string>();
+  const seen = new Set<string>();
+  let clock = Date.parse("2026-11-19T00:00:00Z");
+  for (let sweep = 0; sweep < 2; sweep++) {
+    for (const a of orderAccountsForScheduling(accounts, attempts, 3)) {
+      seen.add(a.id);
+      // Any outcome (even failure) writes an ingestion_runs row → new attempt.
+      attempts.set(a.id, new Date((clock += 60_000)).toISOString());
+    }
+  }
+  assertEquals(seen.size, 5);
+});
+
+// ── YouTube error classification ───────────────────────────────
+
+function mockFetchStatus(status: number, reasons: string[]) {
+  const original = globalThis.fetch;
+  globalThis.fetch = (() =>
+    Promise.resolve(
+      new Response(
+        JSON.stringify({ error: { code: status, errors: reasons.map((reason) => ({ reason })) } }),
+        { status },
+      ),
+    )) as typeof fetch;
+  return () => {
+    globalThis.fetch = original;
+  };
+}
+
+const ytCtx = {
+  account: { connectedAccountId: "acc-1", workspaceId: "ws-1", platformAccountId: "UC123" },
+  accessToken: "secret-access-token",
+  limit: 10,
+  pageSize: 5,
+  charge: () => {},
+};
+
+Deno.test("youtubeAdapter: 403 commentsDisabled maps to CommentsDisabledError", async () => {
+  const restore = mockFetchStatus(403, ["commentsDisabled"]);
+  try {
+    await assertRejects(
+      () => youtubeAdapter.fetchComments(ytCtx, { platformVideoId: "v1" }, { cursor: null }),
+      CommentsDisabledError,
+    );
+  } finally {
+    restore();
+  }
+});
+
+Deno.test("youtubeAdapter: 403 quotaExceeded maps to a platform QuotaExhaustedError", async () => {
+  const restore = mockFetchStatus(403, ["quotaExceeded"]);
+  try {
+    const err = await assertRejects(
+      () => youtubeAdapter.fetchComments(ytCtx, { platformVideoId: "v1" }, { cursor: null }),
+      QuotaExhaustedError,
+    );
+    assertEquals(err.source, "platform");
+  } finally {
+    restore();
+  }
+});
+
+Deno.test("youtubeAdapter: other 403s and 401s stay generic errors without the token", async () => {
+  for (const [status, reasons] of [[403, ["forbidden"]], [401, ["authError"]]] as const) {
+    const restore = mockFetchStatus(status, [...reasons]);
+    try {
+      const err = await assertRejects(
+        () => youtubeAdapter.fetchComments(ytCtx, { platformVideoId: "v1" }, { cursor: null }),
+        YouTubeApiError,
+      );
+      assert(!(err instanceof CommentsDisabledError));
+      assertEquals(err.status, status);
+      assert(!err.message.includes("secret-access-token"));
+    } finally {
+      restore();
+    }
   }
 });
